@@ -26,6 +26,7 @@ from .data import (
     get_next_batch,
     get_pretraining_dataloaders,
 )
+from .data.megatron.zpd_lp_dataset import ZPDLPController
 from .distributed import wrap_model_container_for_distributed_training
 from .dtensors import dtensor_to_tensor
 from .enums import TuningMethod
@@ -407,6 +408,20 @@ def train(
     if not is_pipeline_parallel_enabled:
         assert len(model_container) == 1
 
+    zpd_lp_controller = getattr(train_dataloader_iterator, "zpd_lp_controller", None) or ZPDLPController.get_active()
+    lr_decay_start_step = (
+        args.lr_scheduler_args.num_warmup_steps + args.lr_scheduler_args.num_constant_steps
+        if args.lr_scheduler_args.num_decay_steps is not None
+        else num_training_steps + 1
+    )
+    if zpd_lp_controller is not None and not zpd_lp_controller.scheduler.is_initialized:
+        zpd_lp_controller.probe_and_update(
+            model_container=model_container,
+            global_step=global_step,
+            experiments_tracker=experiments_tracker,
+            in_lr_decay_phase=global_step > lr_decay_start_step,
+        )
+
     if tuning_method == TuningMethod.full_finetuning:
         model_flops = None
     else:
@@ -542,6 +557,14 @@ def train(
             grad_norm_tracker = MetricsTrackingDict({})
             aux_loss_tracker = MetricsTrackingDict({})
 
+        if zpd_lp_controller is not None and global_step % zpd_lp_controller.probe_interval == 0:
+            zpd_lp_controller.probe_and_update(
+                model_container=model_container,
+                global_step=global_step,
+                experiments_tracker=experiments_tracker,
+                in_lr_decay_phase=global_step > lr_decay_start_step,
+            )
+
         if eval_during_training and (global_step % eval_interval == 0 or global_step == num_training_steps):
             evaluate(
                 val_dataloaders=val_dataloaders,
@@ -570,6 +593,8 @@ def train(
                     "commit_id": _commit_id,
                     "cumulative_cost_usd": cumulative_cost_usd,
                 }
+                if zpd_lp_controller is not None:
+                    metadata["zpd_lp_state"] = zpd_lp_controller.state_dict()
 
             save_checkpoint(
                 args=args,
@@ -803,7 +828,10 @@ def main(args_class: type[DistillationArgs | TrainingArgs] = TrainingArgs) -> No
 
     if tuning_method != TuningMethod.full_finetuning:
         train_dataloader, val_dataloaders, test_dataloaders = get_pretraining_dataloaders(
-            args, tokenizer, metadata.get("consumed_samples", 0)
+            args,
+            tokenizer,
+            metadata.get("consumed_samples", 0),
+            zpd_lp_state=metadata.get("zpd_lp_state"),
         )
 
     experiments_tracker = ExperimentsTracker(

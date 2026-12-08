@@ -1,0 +1,221 @@
+# 350M WSD Baseline Anchor (`vela-fsdp-pretrain`): Standard Dense cl100k BPE (354.45M total: 102.76M tied emb + 251.69M 15L d=1024 backbone).
+# Derived from `lt_400M_bpe_cl100k.yml` (404.79M, 18L, lr=1.0e-3): lr scaled via 1/sqrt(N_backbone) -> lr=0.0011.
+# Native WSD schedule: 2,000 warmup + 52,963 constant + 6,107 cosine cooldown = 61,070 steps (32.02B cl100k tokens).
+# Launch: sbatch scripts/bluevela/pretrain_vela.sbatch configs/auto_curriculum/ac_350M_bpe_cl100k_wsd.yml
+datasets:
+- class_name: MegatronDataset
+  data_name: Megatron
+  data_sampling_ratio: 1
+  class_args:
+    eval_steps: 4
+    data_cache_path: /proj/dmfexp/nima/.cache/megatron_ac_350M/ac_350M_bpe_cl100k_wsd
+    data_path:
+    - 0.35
+    - /proj/dmfexp/datasets-shared/granite-4-cmix-FULL/web-nemotron-cc-hq-p2_0
+    - 0.35
+    - /proj/dmfexp/datasets-shared/granite-4-cmix-FULL/web-nemotron-cc-hq-p2_1
+    - 0.15
+    - /proj/dmfexp/datasets-shared/granite-4-cmix-FULL/megamath-web-pro_0
+    - 0.15
+    - /proj/dmfexp/datasets-shared/granite-4-cmix-FULL/finemath-3plus-rewritten_0
+    split: 99,0.5,0.5
+    sequence_length: 4096
+tokenizer_args:
+  tokenizer_name: /proj/dmfexp/datasets-shared/granite-4-cmix-FULL/tokenizers/granite-4.0-tiktoken
+model_args:
+  pretrained_config:
+    model_type: gpt_base
+    vocab_size: 100352
+    hidden_size: 1024
+    num_layers: 15
+    max_position_embeddings: 4096
+    normalization_function: rmsnorm
+    layer_norm_epsilon: 1.0e-05
+    position_embedding_type: rope
+    rope_theta: 10000
+    rope_scaling: null
+    rope_dim: 64
+    m_emb: null
+    m_width: null
+    m_residual: null
+    initializer_range: 0.02
+    init_method: normal
+    embedding_init_method: normal
+    use_depth_scaled_init: true
+    tie_word_embeddings: true
+    bos_token_id: 100257
+    eos_token_id: 100257
+    pad_token_id: 100256
+    bytes_per_token: 4.7473
+    sequence_mixer_blocks:
+    - sequence_mixer_type: softmax_attention
+      num_attention_heads: 16
+      num_key_value_heads: 16
+      add_bias: false
+    - sequence_mixer_type: softmax_attention
+      num_attention_heads: 16
+      num_key_value_heads: 16
+      add_bias: false
+    - sequence_mixer_type: softmax_attention
+      num_attention_heads: 16
+      num_key_value_heads: 16
+      add_bias: false
+    - sequence_mixer_type: softmax_attention
+      num_attention_heads: 16
+      num_key_value_heads: 16
+      add_bias: false
+    - sequence_mixer_type: softmax_attention
+      num_attention_heads: 16
+      num_key_value_heads: 16
+      add_bias: false
+    - sequence_mixer_type: softmax_attention
+      num_attention_heads: 16
+      num_key_value_heads: 16
+      add_bias: false
+    - sequence_mixer_type: softmax_attention
+      num_attention_heads: 16
+      num_key_value_heads: 16
+      add_bias: false
+    - sequence_mixer_type: softmax_attention
+      num_attention_heads: 16
+      num_key_value_heads: 16
+      add_bias: false
+    - sequence_mixer_type: softmax_attention
+      num_attention_heads: 16
+      num_key_value_heads: 16
+      add_bias: false
+    - sequence_mixer_type: softmax_attention
+      num_attention_heads: 16
+      num_key_value_heads: 16
+      add_bias: false
+    - sequence_mixer_type: softmax_attention
+      num_attention_heads: 16
+      num_key_value_heads: 16
+      add_bias: false
+    - sequence_mixer_type: softmax_attention
+      num_attention_heads: 16
+      num_key_value_heads: 16
+      add_bias: false
+    - sequence_mixer_type: softmax_attention
+      num_attention_heads: 16
+      num_key_value_heads: 16
+      add_bias: false
+    - sequence_mixer_type: softmax_attention
+      num_attention_heads: 16
+      num_key_value_heads: 16
+      add_bias: false
+    - sequence_mixer_type: softmax_attention
+      num_attention_heads: 16
+      num_key_value_heads: 16
+      add_bias: false
+    mlp_blocks:
+    - mlp_type: MLP
+      activation_function: swiglu
+      intermediate_size: 4096
+      add_bias: false
+    - mlp_type: MLP
+      activation_function: swiglu
+      intermediate_size: 4096
+      add_bias: false
+    - mlp_type: MLP
+      activation_function: swiglu
+      intermediate_size: 4096
+      add_bias: false
+    - mlp_type: MLP
+      activation_function: swiglu
+      intermediate_size: 4096
+      add_bias: false
+    - mlp_type: MLP
+      activation_function: swiglu
+      intermediate_size: 4096
+      add_bias: false
+    - mlp_type: MLP
+      activation_function: swiglu
+      intermediate_size: 4096
+      add_bias: false
+    - mlp_type: MLP
+      activation_function: swiglu
+      intermediate_size: 4096
+      add_bias: false
+    - mlp_type: MLP
+      activation_function: swiglu
+      intermediate_size: 4096
+      add_bias: false
+    - mlp_type: MLP
+      activation_function: swiglu
+      intermediate_size: 4096
+      add_bias: false
+    - mlp_type: MLP
+      activation_function: swiglu
+      intermediate_size: 4096
+      add_bias: false
+    - mlp_type: MLP
+      activation_function: swiglu
+      intermediate_size: 4096
+      add_bias: false
+    - mlp_type: MLP
+      activation_function: swiglu
+      intermediate_size: 4096
+      add_bias: false
+    - mlp_type: MLP
+      activation_function: swiglu
+      intermediate_size: 4096
+      add_bias: false
+    - mlp_type: MLP
+      activation_function: swiglu
+      intermediate_size: 4096
+      add_bias: false
+    - mlp_type: MLP
+      activation_function: swiglu
+      intermediate_size: 4096
+      add_bias: false
+tuning_args:
+  tuning_method: pretraining
+save_args:
+  save_path: /proj/dmfexp/nima/checkpoints/auto_curriculum_350M_32B/ac_350M_bpe_cl100k_wsd
+  save_interval: 500
+  max_to_keep: 2
+  token_milestones_b:
+  - 4.0
+  - 8.0
+  - 16.0
+  - 24.0
+  - 28.0
+  - 31.97
+load_args:
+  load_path: /proj/dmfexp/nima/checkpoints/auto_curriculum_350M_32B/ac_350M_bpe_cl100k_wsd
+logging_args:
+  log_interval: 10
+  wandb_args:
+    project: auto-curriculum-350m-32B
+    name: ac_350M_bpe_cl100k_wsd
+training_parameters:
+  num_training_steps: 61070
+  eval_interval: 2000
+  eval_during_training: true
+  micro_batch_size: 4
+  gradient_accumulation_steps: 4
+  gradient_clipping: 1.0
+optimizer_args:
+  class_name: TorchAdamW
+  param_groups: configs/param-groups/normal.yml
+  class_args:
+    lr: 0.0011
+    weight_decay: 0.1
+    betas:
+    - 0.9
+    - 0.95
+    eps: 1.0e-08
+lr_scheduler_args:
+  lr_decay_style: cosine
+  lr_decay_factor: 0.1
+  num_warmup_steps: 2000
+  num_constant_steps: 52963
+  num_decay_steps: 6107
+mixed_precision_args:
+  dtype: bf16
+distributed_args:
+  fsdp_algorithm: 2
+  gradient_checkpointing_method: block
+  torch_compile: true
+  stage: 0

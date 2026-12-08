@@ -21,5 +21,18 @@ def disable_generation_cache():
         _IS_GENERATION_CACHE_ENABLED = original
 
 
+@contextmanager
+def enable_generation_cache():
+    global _IS_GENERATION_CACHE_ENABLED
+    original = _IS_GENERATION_CACHE_ENABLED
+
+    _IS_GENERATION_CACHE_ENABLED = True
+
+    try:
+        yield
+    finally:
+        _IS_GENERATION_CACHE_ENABLED = original
+
+
 def is_generation_cache_enabled() -> bool:
     return _IS_GENERATION_CACHE_ENABLED

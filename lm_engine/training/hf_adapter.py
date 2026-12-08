@@ -34,6 +34,9 @@ from .models import (
     LadderResidualConfig,
     LadderResidualForCausalLM,
     LadderResidualModel,
+    LearnedTokenizerConfig,
+    LearnedTokenizerForCausalLM,
+    LearnedTokenizerModel,
     PaLMConfig,
     PaLMForCausalLM,
     PaLMModel,
@@ -60,6 +63,7 @@ _CUSTOM_MODEL_REGISTRY = [
     (GPTBaseConfig, GPTBaseModel, GPTBaseForCausalLM),
     (GPTCrossLayerConfig, GPTCrossLayerModel, GPTCrossLayerForCausalLM),
     (LadderResidualConfig, LadderResidualModel, LadderResidualForCausalLM),
+    (LearnedTokenizerConfig, LearnedTokenizerModel, LearnedTokenizerForCausalLM),
     (PaLMConfig, PaLMModel, PaLMForCausalLM),
 ]
 
@@ -255,6 +259,11 @@ class LLMAdapter_HF(PreTrainedModel, GenerationMixin):
     def can_generate(self) -> bool:
         return True
 
+    def generate(self, *args, **kwargs):
+        if hasattr(self.model, "generate"):
+            return self.model.generate(*args, **kwargs)
+        return super().generate(*args, **kwargs)
+
     def get_input_embeddings(self) -> ParameterizedEmbedding | None:
         return self.model.transformer.wte if self.model.is_first_stage else None
 
@@ -320,7 +329,11 @@ def build_hf_adapter_classes(config_class: type[CommonConfig]) -> type[LLMAdapte
     `model_class.config_class.__name__ == config_class.__name__`, and since a single `LLMAdapter_HF` wraps every
     lm_engine architecture, each one needs its own identically-named config shim to pass that check."""
 
-    adapter_config_class = type(config_class.__name__, (LLMAdapter_HFConfig,), {})
+    adapter_config_class = type(
+        config_class.__name__,
+        (LLMAdapter_HFConfig,),
+        {"__module__": config_class.__module__, "__qualname__": config_class.__qualname__},
+    )
     adapter_model_class = type(f"{config_class.__name__}LLMAdapter_HF", (LLMAdapter_HF,), {})
     adapter_model_class.config_class = adapter_config_class
 

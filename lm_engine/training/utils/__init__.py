@@ -30,7 +30,7 @@ from ...utils import (
     is_zstandard_available,
 )
 from .cpp_extension import compile_cpp_extension
-from .generation_cache import disable_generation_cache, is_generation_cache_enabled
+from .generation_cache import disable_generation_cache, enable_generation_cache, is_generation_cache_enabled
 from .hf_hub import download_repo
 from .mixed_precision import normalize_dtype_string, string_to_torch_dtype, torch_dtype_to_string
 from .safetensors import SafeTensorsWeightsManager

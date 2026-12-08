@@ -4,14 +4,23 @@
 
 import torch
 
-from .constants import MOE_EXPERT_FREQUENCY, MOE_ROUTER_AUX_LOSS, MOE_Z_LOSS
+from .constants import (
+    FSQ_CONTRASTIVE_LOSS,
+    MOE_EXPERT_FREQUENCY,
+    MOE_ROUTER_AUX_LOSS,
+    MOE_Z_LOSS,
+    MTP_LOSS,
+)
 from .logging_utils import MetricsTrackingDict
+
+
+_AUX_LOSS_PREFIXES = [MOE_ROUTER_AUX_LOSS, MOE_Z_LOSS, FSQ_CONTRASTIVE_LOSS, MTP_LOSS]
 
 
 class ExtraMetrics(MetricsTrackingDict):
     def is_aux_loss_zero(self) -> bool:
         for key in self:
-            is_loss = any(key.startswith(prefix) for prefix in [MOE_ROUTER_AUX_LOSS, MOE_Z_LOSS])
+            is_loss = any(key.startswith(prefix) for prefix in _AUX_LOSS_PREFIXES)
             if is_loss and self[key] is not None:
                 return False
 
@@ -45,8 +54,9 @@ class ExtraMetrics(MetricsTrackingDict):
                 loss, _ = value
                 metrics[key] = loss
 
-                prefix = MOE_ROUTER_AUX_LOSS if key.startswith(MOE_ROUTER_AUX_LOSS) else MOE_Z_LOSS
-                totals[prefix] = totals.get(prefix, 0) + loss
+                matched_prefix = next((p for p in _AUX_LOSS_PREFIXES if key.startswith(p)), key)
+                if matched_prefix != key:
+                    totals[matched_prefix] = totals.get(matched_prefix, 0) + loss
             else:
                 metrics[key] = value
 
@@ -55,7 +65,7 @@ class ExtraMetrics(MetricsTrackingDict):
         return metrics
 
     def _is_loss(self, key: str) -> bool:
-        for prefix in [MOE_ROUTER_AUX_LOSS, MOE_Z_LOSS]:
+        for prefix in _AUX_LOSS_PREFIXES:
             if key.startswith(prefix):
                 return True
 

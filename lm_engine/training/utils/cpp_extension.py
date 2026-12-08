@@ -26,12 +26,15 @@ def compile_cpp_extension(
     if distributed:
         from ..parallel import ProcessGroupManager
 
-        if ProcessGroupManager.get_global_rank() == 0:
-            module = _compile()
+        if ProcessGroupManager.is_initialized():
+            if ProcessGroupManager.get_global_rank() == 0:
+                module = _compile()
 
-        ProcessGroupManager.barrier()
+            ProcessGroupManager.barrier()
 
-        if ProcessGroupManager.get_global_rank() != 0:
+            if ProcessGroupManager.get_global_rank() != 0:
+                module = _compile()
+        else:
             module = _compile()
     else:
         module = _compile()

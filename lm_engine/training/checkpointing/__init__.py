@@ -6,6 +6,7 @@ import json
 import logging
 import os
 import random
+import shutil
 
 import numpy as np
 import torch
@@ -190,6 +191,8 @@ def save_checkpoint(
 
         log_rank_0(logging.INFO, f"checkpoint saved at {iteration}")
 
+        _maybe_prune_checkpoints(args, iteration)
+
         if os.path.exists(os.path.join(args.save_args.save_path, _KILLSWITCH)):
             ProcessGroupManager.destroy_process_groups()
             exit()
@@ -221,7 +224,7 @@ def load_checkpoint_for_training(
     """
 
     if args.load_args is None or args.load_args.load_path is None:
-        return
+        return 0, {}, None
 
     load_optimizer = args.load_args.load_optimizer
     load_rng_state = args.load_args.load_rng_state
@@ -231,9 +234,14 @@ def load_checkpoint_for_training(
 
     iteration = args.load_args.iteration
     if iteration is None:
-        iteration = json.load(open(_get_latest_checkpointed_iterations_path(args.load_args.load_path), "r"))[
-            "latest_checkpointed_iteration"
-        ]
+        latest_file = _get_latest_checkpointed_iterations_path(args.load_args.load_path)
+        if not os.path.exists(latest_file):
+            log_rank_0(
+                logging.INFO,
+                f"no checkpoint found at {args.load_args.load_path}; starting fresh from iteration 0",
+            )
+            return 0, {}, None
+        iteration = json.load(open(latest_file, "r"))["latest_checkpointed_iteration"]
 
     load_path = _get_base_path(args.load_args.load_path, iteration)
 
@@ -444,3 +452,46 @@ def _get_experiments_tracker_path(path: str) -> str:
 
 def _get_metadata_path(path: str) -> str:
     return os.path.join(path, "metadata.json")
+
+
+def _maybe_prune_checkpoints(args: TrainingArgs, latest_iteration: int) -> None:
+    max_to_keep = args.save_args.max_to_keep
+    if max_to_keep is None or max_to_keep <= 0:
+        return
+
+    if ProcessGroupManager.is_initialized() and ProcessGroupManager.get_global_rank() != 0:
+        ProcessGroupManager.barrier()
+        return
+
+    base_dir = args.save_args.save_path
+    protected_steps: set[int] = {int(latest_iteration)}
+    milestones = args.save_args.token_milestones_b
+    if milestones and args.datasets:
+        seq_len = args.datasets[0].class_args.get("sequence_length")
+        gbs = args.training_parameters.global_batch_size
+        save_interval = max(1, int(args.save_args.save_interval))
+        if seq_len and gbs:
+            tok_per_step = int(seq_len) * int(gbs)
+            for m_b in milestones:
+                raw_step = int(round((float(m_b) * 1.0e9) / tok_per_step))
+                snapped = max(save_interval, int(round(raw_step / save_interval)) * save_interval)
+                protected_steps.add(snapped)
+
+    step_dirs: list[tuple[int, str]] = []
+    if os.path.isdir(base_dir):
+        for entry in os.listdir(base_dir):
+            if entry.startswith("global_step"):
+                suffix = entry.removeprefix("global_step")
+                if suffix.isdigit():
+                    step_dirs.append((int(suffix), os.path.join(base_dir, entry)))
+
+    step_dirs.sort(key=lambda x: x[0])
+    rolling = [(s, p) for s, p in step_dirs if s not in protected_steps]
+    keep_rolling = max(0, int(max_to_keep) - 1)
+    to_remove = rolling[:-keep_rolling] if keep_rolling > 0 else rolling
+    for s, p in to_remove:
+        shutil.rmtree(p, ignore_errors=True)
+        log_rank_0(logging.INFO, f"pruned old rolling checkpoint global_step{s}")
+
+    if ProcessGroupManager.is_initialized():
+        ProcessGroupManager.barrier()

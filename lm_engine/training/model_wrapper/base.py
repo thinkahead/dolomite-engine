@@ -5,10 +5,12 @@
 from __future__ import annotations
 
 import logging
+import math
 from contextlib import nullcontext
 
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 from torch.distributed.tensor import Replicate
 from transformers import AutoConfig, AutoModelForCausalLM, AutoTokenizer
 
@@ -138,6 +140,21 @@ class ModelWrapper(nn.Module):
 
         extra_metrics: ExtraMetrics | None = getattr(model_outputs, "extra_metrics", None)
         output = MetricsTrackingDict({"loss": loss, "lm_loss": lm_loss})
+
+        bytes_per_token = getattr(self.config, "bytes_per_token", None)
+        if bytes_per_token is not None and bytes_per_token > 0:
+            output["bpb"] = lm_loss.detach() / (math.log(2.0) * float(bytes_per_token))
+
+        zpd_score = _maybe_compute_zpd_probe_score(
+            wrapper=self,
+            logits=None if use_fused_linear_cross_entropy_kernel else model_outputs.logits,
+            hidden_states=model_outputs.last_hidden_state if use_fused_linear_cross_entropy_kernel else None,
+            vocab_weight=get_output_embeddings(self.model).weight if use_fused_linear_cross_entropy_kernel else None,
+            labels=labels,
+            shift_logits_and_labels=shift_logits_and_labels,
+        )
+        if zpd_score is not None:
+            output["zpd_score"] = zpd_score
 
         if extra_metrics is not None and not extra_metrics.is_aux_loss_zero():
             aux_loss = extra_metrics.aggregate_loss()
@@ -347,6 +364,74 @@ class ModelWrapper(nn.Module):
 
     def has_teacher_model(self) -> bool:
         return False
+
+
+@torch._dynamo.disable
+def _maybe_compute_zpd_probe_score(
+    wrapper: ModelWrapper,
+    logits: torch.Tensor | None,
+    hidden_states: torch.Tensor | None,
+    vocab_weight: torch.Tensor | None,
+    labels: torch.Tensor | None,
+    shift_logits_and_labels: bool = False,
+    chunk_tokens: int = 2048,
+) -> torch.Tensor | None:
+    """Compute token-level ZPD band utility on eval probe batches with <0.85 GB temporary fp32 VRAM."""
+    band = getattr(wrapper, "_zpd_probe_band", None)
+    if band is None or labels is None or (logits is None and (hidden_states is None or vocab_weight is None)):
+        return None
+
+    if shift_logits_and_labels:
+        labels = labels[:, 1:]
+        if logits is not None:
+            logits = logits[:, :-1]
+        if hidden_states is not None:
+            hidden_states = hidden_states[:, :-1]
+
+    band_low, band_high = float(band[0]), float(band[1])
+    mid = 0.5 * (band_low + band_high)
+    half_w = max(1.0e-4, 0.5 * (band_high - band_low))
+
+    flat_labels = labels.reshape(-1)
+    n_total = flat_labels.numel()
+    flat_logits = logits.reshape(-1, logits.size(-1)) if logits is not None else None
+    flat_hidden = hidden_states.reshape(-1, hidden_states.size(-1)) if hidden_states is not None else None
+    ref_device = flat_logits.device if flat_logits is not None else flat_hidden.device
+
+    zpd_sum = torch.zeros((), device=ref_device, dtype=torch.float32)
+    valid_cnt = 0
+
+    for start in range(0, n_total, chunk_tokens):
+        end = min(n_total, start + chunk_tokens)
+        lbl_chunk = flat_labels[start:end]
+        valid = lbl_chunk != -100
+        n_v = int(valid.sum().item())
+        if n_v == 0:
+            continue
+        logits_chunk = (
+            flat_logits[start:end].float()
+            if flat_logits is not None
+            else F.linear(flat_hidden[start:end], vocab_weight).float()
+        )
+        tok_nll = F.cross_entropy(
+            logits_chunk,
+            lbl_chunk,
+            ignore_index=-100,
+            reduction="none",
+        )
+        p = torch.exp(-tok_nll[valid])
+        in_band = (p >= band_low) & (p <= band_high)
+        below = p < band_low
+        z_in = 1.0 - 0.5 * ((p - mid) / half_w).square()
+        z_lo = 0.5 * (p / max(band_low, 1.0e-4))
+        z_hi = 0.5 * torch.clamp((1.0 - p) / max(1.0 - band_high, 1.0e-4), min=0.0)
+        z_tok = torch.where(in_band, z_in, torch.where(below, z_lo, z_hi))
+        zpd_sum = zpd_sum + z_tok.sum()
+        valid_cnt += n_v
+
+    if valid_cnt == 0:
+        return torch.zeros((), device=ref_device, dtype=torch.float32)
+    return zpd_sum / float(valid_cnt)
 
 
 def _remove_first_occurance(string: str, substring: str) -> str:

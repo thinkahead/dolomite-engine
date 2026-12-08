@@ -10,6 +10,9 @@
     - class_name: RMSNorm
       parameter_names:
         - weight
+    - class_name: LocalRMSNorm
+      parameter_names:
+        - weight
     - class_name: LayerNorm
       parameter_names:
         - weight
@@ -21,6 +24,10 @@
         - dt_bias
   patterns:
     - "*.bias"
+    - "*bos_latent"
+    - "*patch_pos_emb"
+    - "*mid_skip_bos*"
+    - "*tap_bos*"
   params_group_kwargs:
     weight_decay: 0
 

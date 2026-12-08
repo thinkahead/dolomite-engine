@@ -12,6 +12,12 @@ from ..logging_utils import log_rank_0
 from ..parallel import ProcessGroupManager
 from .dataloader import ResumableDataLoader
 from .megatron import GPTDataset, MegatronBatchSampler, build, compile_helpers
+from .megatron.zpd_lp_dataset import (
+    ZPDLPController,
+    get_zpd_lp_megatron_dataloaders,
+    get_zpd_lp_retokenized_dataloaders,
+)
+from .retokenized_megatron import get_retokenized_megatron_dataloaders
 
 
 def _get_train_val_test_samples(
@@ -60,14 +66,28 @@ def _get_dataloader(
 
 
 def get_pretraining_dataloaders(
-    args: TrainingArgs, tokenizer: TOKENIZER_TYPE, consumed_samples: int
+    args: TrainingArgs,
+    tokenizer: TOKENIZER_TYPE,
+    consumed_samples: int,
+    zpd_lp_state: dict | None = None,
 ) -> tuple[ResumableDataLoader, list[ResumableDataLoader], list[ResumableDataLoader]]:
     assert len(args.datasets) == 1
+    ZPDLPController.set_active(None)
 
-    if args.datasets[0].class_name in ("FSDPDataset", "IBMDataset"):
+    class_name = args.datasets[0].class_name
+    if class_name in ("FSDPDataset", "IBMDataset"):
         from .ibm import get_ibm_dataloaders
 
         return get_ibm_dataloaders(args, tokenizer)
+
+    if class_name == "RetokenizedMegatronDataset":
+        if args.zpd_lp_args.enabled:
+            return get_zpd_lp_retokenized_dataloaders(args, consumed_samples, zpd_lp_state=zpd_lp_state)
+        return get_retokenized_megatron_dataloaders(args, consumed_samples)
+
+    if class_name == "MegatronDataset" and args.zpd_lp_args.enabled:
+        return get_zpd_lp_megatron_dataloaders(args, tokenizer, consumed_samples, zpd_lp_state=zpd_lp_state)
+
     class_args = args.datasets[0].class_args
 
     assert args.datasets[0].max_input_tokens is None

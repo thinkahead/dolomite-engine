@@ -103,8 +103,11 @@ def get_model_tflops(
         return 0
 
     b = batch_size
-    s = sequence_length
+    total_stride = getattr(config, "total_stride", 1)
+    s_fine = sequence_length
+    s = max(1, s_fine // total_stride)
     h = config.hidden_size
+    h_out = getattr(config, "d_local", h)
     v = config.vocab_size
 
     num_layers_checkpointed = (
@@ -206,7 +209,7 @@ def get_model_tflops(
 
         total_flops += mlp_flops
 
-    total_flops += _get_linear_flops(b * s, h, v)
+    total_flops += _get_linear_flops(b * s_fine, h_out, v)
     total_flops /= 10**12
 
     return total_flops

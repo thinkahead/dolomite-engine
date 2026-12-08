@@ -5,4 +5,5 @@
 from .gpt_base import GPTBaseConfig, GPTBaseForCausalLM, GPTBaseModel
 from .gpt_crosslayer import GPTCrossLayerConfig, GPTCrossLayerForCausalLM, GPTCrossLayerModel
 from .ladder_residual import LadderResidualConfig, LadderResidualForCausalLM, LadderResidualModel
+from .learned_tokenizer import LearnedTokenizerConfig, LearnedTokenizerForCausalLM, LearnedTokenizerModel
 from .palm import PaLMConfig, PaLMForCausalLM, PaLMModel

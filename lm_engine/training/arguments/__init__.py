@@ -3,6 +3,8 @@
 # **************************************************
 
 from argparse import ArgumentParser
+import os
+from pathlib import Path
 from typing import Any
 
 from pydantic import field_validator
@@ -146,6 +148,10 @@ class SaveArgs(BaseArgs):
     save_optimizer: bool = True
     # whether to use async checkpointing
     async_checkpointing: bool = False
+    # optional rolling checkpoint retention count (keeps milestone steps permanently)
+    max_to_keep: int | None = None
+    # optional list of token milestones (in billions of tokens) preserved from rolling pruning
+    token_milestones_b: list[float] | None = None
 
     def model_post_init(self, __context: Any) -> None:
         _check_not_None([(self.save_path, "save_path"), (self.save_interval, "save_interval")])
@@ -239,7 +245,14 @@ class OptimizerArgs(BaseArgs):
     @field_validator("param_groups", mode="before")
     @classmethod
     def _resolve_param_groups_path(cls, value: Any) -> Any:
-        return load_yaml(value) if isinstance(value, str) else value
+        if isinstance(value, str):
+            p = Path(value)
+            if not p.exists():
+                repo_candidate = Path(__file__).resolve().parents[3] / value
+                if repo_candidate.exists():
+                    p = repo_candidate
+            return load_yaml(str(p))
+        return value
 
     # backward hooked optimizer
     use_optimizer_with_backward_hook: bool = False
@@ -416,6 +429,67 @@ class KernelArgs(BaseArgs):
         Kernel.validate_enabled(self.kernels)
 
 
+class ZPDLPArgs(BaseArgs):
+    # enable softened ZPD+LP (Zone of Proximal Development + Learning Progress) auto-curriculum
+    enabled: bool = False
+    # stratify each Megatron shard into K disjoint document-length complexity tiers (1 = per-shard arms)
+    num_tiers_per_shard: int = 1
+    # optional custom names for curriculum arms (auto-derived from shard basenames when None)
+    arm_names: list[str] | None = None
+    # held-out validation probe & sampling-weight update interval in optimization steps
+    probe_interval: int = 250
+    # number of micro-batches per DP rank evaluated on each arm's disjoint val split per probe
+    probe_steps: int = 2
+    # ZPD competence mode: "token_prob_band" (domain-entropy invariant) or "nll_competence"
+    zpd_mode: str = "token_prob_band"
+    # ZPD competence band [acc_band_low, acc_band_high], peaking at midpoint
+    acc_band_low: float = 0.15
+    acc_band_high: float = 0.85
+    # NLL-to-competence mapping parameters (used only when zpd_mode == "nll_competence")
+    nll_baseline: float = 1.15
+    nll_slope: float = 0.45
+    # EMA smoothing factor for relative learning progress
+    lp_ema_alpha: float = 0.5
+    # sliding window (in probe intervals) for computing relative NLL drop
+    lp_window_probes: int = 4
+    # noise floor for cross-arm relative LP normalization
+    lp_noise_floor: float = 1.0e-3
+    # normalize LP and ZPD signals across arms to [0, 1]
+    normalize_signals: bool = True
+    # utility weights: u_i = lp_weight * lp_i + zpd_weight * zpd_i + forgetting_weight * forgetting_i
+    lp_weight: float = 1.0
+    zpd_weight: float = 1.0
+    forgetting_weight: float = 0.5
+    # softmax temperature (v2 softened anti-collapse default: 0.6)
+    temperature: float = 0.6
+    # exploration floor fraction mixed with prior / uniform distribution
+    exploration_floor: float = 0.15
+    # water-filling cap multiplier relative to base prior (`w_i <= min(max_arm_abs_cap, max_arm_weight_mult * prior_i)`)
+    max_arm_weight_mult: float = 2.5
+    # absolute upper bound on any single arm's sampling probability (when M > 1)
+    max_arm_abs_cap: float = 0.65
+    # tilt around `data_path` base mixture priors (True) vs uniform `1 / M` (False)
+    use_prior_weights: bool = True
+    # keep curriculum weights frozen during the final WSD LR decay/cooldown phase
+    freeze_during_lr_decay: bool = False
+
+    def model_post_init(self, __context: Any) -> None:
+        assert self.num_tiers_per_shard >= 1, "num_tiers_per_shard must be >= 1"
+        assert self.probe_interval >= 1, "probe_interval must be >= 1"
+        assert self.probe_steps >= 1, "probe_steps must be >= 1"
+        assert self.zpd_mode in (
+            "token_prob_band",
+            "nll_competence",
+        ), f"unexpected zpd_mode ({self.zpd_mode}); choose 'token_prob_band' or 'nll_competence'"
+        assert 0.0 < self.acc_band_low < self.acc_band_high < 1.0, "require 0 < acc_band_low < acc_band_high < 1"
+        assert 0.0 < self.lp_ema_alpha <= 1.0, "require 0 < lp_ema_alpha <= 1"
+        assert self.lp_window_probes >= 1, "lp_window_probes must be >= 1"
+        assert self.temperature > 0.0, "temperature must be > 0"
+        assert 0.0 <= self.exploration_floor <= 0.5, "require 0 <= exploration_floor <= 0.5"
+        assert self.max_arm_weight_mult >= 1.0, "max_arm_weight_mult must be >= 1.0"
+        assert 0.0 < self.max_arm_abs_cap <= 1.0, "require 0 < max_arm_abs_cap <= 1.0"
+
+
 class TeacherArgs(BaseArgs):
     # model name on huggingface hub
     model_name: str | None = None
@@ -462,6 +536,8 @@ class TrainingArgs(BaseArgs):
     distributed_args: DistributedArgs = DistributedArgs()
     # kernel args
     kernel_args: KernelArgs = KernelArgs()
+    # softened ZPD+LP auto-curriculum arguments
+    zpd_lp_args: ZPDLPArgs = ZPDLPArgs()
 
     def model_post_init(self, __context: Any) -> None:
         _check_not_None(

@@ -69,6 +69,7 @@ class CommonConfig(BaseArgs):
     tie_word_embeddings: bool
     router_aux_loss_coef: float | None = None
     rope_dim: int | None = None
+    bytes_per_token: float | None = None
 
     def model_post_init(self, __context: Any) -> None:
         assert (

@@ -73,6 +73,7 @@ class ExperimentsTracker:
 
             wandb.define_metric("train/*", step_metric="iteration", step_sync=True)
             wandb.define_metric("val/*", step_metric="iteration", step_sync=True)
+            wandb.define_metric("zpd_lp/*", step_metric="iteration", step_sync=True)
 
         if self.clearml_enabled:
             # Task.init reads CLEARML_API_ACCESS_KEY / _SECRET_KEY / _HOST from the env.

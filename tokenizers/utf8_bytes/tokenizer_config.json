@@ -1,0 +1,20 @@
+{
+  "added_tokens_decoder": {
+    "0": {
+      "content": "Ā",
+      "lstrip": false,
+      "normalized": false,
+      "rstrip": false,
+      "single_word": false,
+      "special": true
+    }
+  },
+  "bos_token": "Ā",
+  "clean_up_tokenization_spaces": false,
+  "eos_token": "Ā",
+  "extra_special_tokens": {},
+  "model_max_length": 1000000,
+  "pad_token": "Ā",
+  "tokenizer_class": "PreTrainedTokenizer",
+  "unk_token": "Ā"
+}
