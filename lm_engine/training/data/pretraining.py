@@ -76,6 +76,11 @@ def get_pretraining_dataloaders(
 
     class_name = args.datasets[0].class_name
     if class_name in ("FSDPDataset", "IBMDataset"):
+        if args.zpd_lp_args.enabled:
+            from .ibm import get_zpd_lp_ibm_dataloaders
+
+            return get_zpd_lp_ibm_dataloaders(args, tokenizer, zpd_lp_state=zpd_lp_state)
+
         from .ibm import get_ibm_dataloaders
 
         return get_ibm_dataloaders(args, tokenizer)

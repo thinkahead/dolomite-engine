@@ -1384,15 +1384,31 @@ class SamplingDataset(_WrapperDataset):
         delimiter_token: Any,
         datasets=None,
         weights=None,
+        weights_shm=None,
     ):
         super().__init__(dataset)
         self.datapath = datapath
         self.delimiter = delimiter_token
 
         self.get_datasets_weights(datasets, weights)
+        # Optional shared-memory live weights for the ZPD+LP auto-curriculum (see get_zpd_lp_ibm_dataloaders).
+        # When provided, __iter__ reads the current sampling weights from this (shared, controller-written)
+        # buffer instead of the frozen self.weights list, so the curriculum propagates into every forked
+        # DataLoader worker. When None, behavior is byte-identical to the static-weight path.
+        self.weights_shm = weights_shm
+        if self.weights_shm is not None:
+            assert len(self.weights_shm) == len(
+                self.datasets
+            ), f"weights_shm length {len(self.weights_shm)} must match number of datasets {len(self.datasets)}"
         self.tokens_seen = [0] * len(self.datasets)
         self.current_iterator = -1
         self.state_params = ["tokens_seen", "current_iterator"]
+
+    def _live_weights(self):
+        # Current target mixture: shared-memory curriculum weights if present, else the static priors.
+        if self.weights_shm is not None:
+            return self.weights_shm.tolist()
+        return self.weights
 
     def setup(self):
         if not self.is_setup:
@@ -1426,8 +1442,9 @@ class SamplingDataset(_WrapperDataset):
             else:
                 # Choose new subdataset to draw from
                 # (whichever is currently most underrepresented compared to target rate)
+                weights = self._live_weights()
                 offset = [
-                    self.weights[i] - self.tokens_seen[i] / (sum(self.tokens_seen) + 1e-9)
+                    weights[i] - self.tokens_seen[i] / (sum(self.tokens_seen) + 1e-9)
                     for i in range(len(self.datasets))
                 ]
                 offset_argmax = max((diff, i) for i, diff in enumerate(offset))[1]
@@ -1461,7 +1478,27 @@ _handler_map = {
 }
 
 
-def build_experimental_data_loader(cfg, tokenizer: TOKENIZER_TYPE):
+def _build_filehandler(cfg, tokenizer: TOKENIZER_TYPE):
+    """Construct the per-shard file handler (COS-streaming / parquet / arrow) from cfg. Shared by the
+    training loader and the ZPD+LP per-arm probe-stream builder so the two stay in lockstep."""
+    assert cfg.file_type in _handler_map, f"File type {cfg.file_type} is not recognized ({list(_handler_map.keys())})"
+    if cfg.file_type == "hf_parquet":
+        assert tokenizer is not None, "You must provide a tokenizer path for hf_parquet raw text file shards."
+        if getattr(cfg, "cos_stream", False):
+            return COSParquetHandler(
+                tokenizer,
+                cfg.col_name,
+                bucket=cfg.cos_bucket,
+                cos_root=cfg.cos_root,
+                local_root=cfg.dataset_path,
+                cache_dir=cfg.cos_cache_dir,
+                keep=getattr(cfg, "cos_keep", 2),
+            )
+        return ParquetHandler(tokenizer, cfg.col_name)
+    return _handler_map[cfg.file_type](cfg.col_name)
+
+
+def build_experimental_data_loader(cfg, tokenizer: TOKENIZER_TYPE, weights_shm=None):
     """
     Pytorch dataloader for stateful, distributed, and rescalable causal language model (CLM) training.
     Assumes underlying data is sequences of integer values.
@@ -1472,6 +1509,10 @@ def build_experimental_data_loader(cfg, tokenizer: TOKENIZER_TYPE):
         Training config containing seq len, dataset, dataset weight, datapath, etc. arguments
     tokenizer : TOKENIZER_TYPE
         If performing tokenization dynamically, the tokenizer to use.
+    weights_shm : torch.Tensor | None
+        Optional shared-memory live sampling weights for the ZPD+LP curriculum (one entry per sub-dataset,
+        in the order parse_data_args returns). When given, SamplingDataset reads its target mixture from this
+        buffer each doc-selection; when None the static cfg.weights path is used (unchanged behavior).
     """
 
     datasets, weights = parse_data_args(cfg.datasets, cfg.weights)
@@ -1483,23 +1524,7 @@ def build_experimental_data_loader(cfg, tokenizer: TOKENIZER_TYPE):
     # Implements dataset sampling and rescalability.
     droplist = [int(x.strip()) for x in cfg.drop_tokens.split(",") if len(x.strip()) > 0]
     droplist = droplist + [cfg.bos_token, cfg.eos_token]
-    assert cfg.file_type in _handler_map, f"File type {cfg.file_type} is not recognized ({list(_handler_map.keys())})"
-    if cfg.file_type == "hf_parquet":
-        assert tokenizer is not None, "You must provide a tokenizer path for hf_parquet raw text file shards."
-        if getattr(cfg, "cos_stream", False):
-            filehandler = COSParquetHandler(
-                tokenizer,
-                cfg.col_name,
-                bucket=cfg.cos_bucket,
-                cos_root=cfg.cos_root,
-                local_root=cfg.dataset_path,
-                cache_dir=cfg.cos_cache_dir,
-                keep=getattr(cfg, "cos_keep", 2),
-            )
-        else:
-            filehandler = ParquetHandler(tokenizer, cfg.col_name)
-    else:
-        filehandler = _handler_map[cfg.file_type](cfg.col_name)
+    filehandler = _build_filehandler(cfg, tokenizer)
 
     # Base reader layer
     data = StreamingDocDataset(
@@ -1526,6 +1551,7 @@ def build_experimental_data_loader(cfg, tokenizer: TOKENIZER_TYPE):
         cfg.eos_token,
         datasets=datasets,
         weights=weights,
+        weights_shm=weights_shm,
     )
     # Wrap above dataset in packing logic to form constant-length lines.
     data = BufferDataset(
@@ -1566,3 +1592,107 @@ def parse_data_args(datas, weights):
     if weights is not None:
         weights = [float(x) for x in splitstrip(weights)]
     return datas, weights
+
+
+def _build_zpd_lp_probe_batches(cfg, tokenizer, arm_names, micro_batch_size, probe_steps):
+    """Cache `probe_steps` probe batches of shape [micro_batch_size, seq_len+1] per arm, drawn once from a
+    fresh per-arm stream built with the SAME tokenization/packing as training (faithful probe). v1 choice:
+    cached-from-train-stream (slight head overlap with training, accepted — see docs §8.17.1)."""
+    probe_batches_per_arm = []
+    for arm in arm_names:
+        arm_cfg = deepcopy(cfg)
+        arm_cfg.set("datasets", [arm])  # single-arm stream
+        arm_cfg.set("weights", [1.0])
+        arm_cfg.set("num_workers", 0)  # one-time pull; no need to fork workers
+        arm_cfg.set("enable_checkpoint", False)  # probe streams must NOT write dataloader checkpoints
+        arm_loader = build_experimental_data_loader(arm_cfg, tokenizer)
+        arm_batches = []
+        for _ in range(probe_steps):
+            batch = next(arm_loader)
+            # DataLoader yields a [micro_batch_size, seq_len+1] tensor (causal_lm -> LongTensor; default collate stacks)
+            t = batch if isinstance(batch, torch.Tensor) else torch.as_tensor(batch)
+            arm_batches.append(t.to(torch.long))
+        probe_batches_per_arm.append(arm_batches)
+        log_rank_0(
+            logging.INFO,
+            f"ZPD+LP probe: cached {probe_steps} x {tuple(arm_batches[0].shape)} batches for arm '{arm}'",
+        )
+    return probe_batches_per_arm
+
+
+def get_zpd_lp_ibm_dataloaders(args, tokenizer, zpd_lp_state=None):
+    """ZPD+LP auto-curriculum over the COS / on-the-fly-tokenization stream (FSDPDataset / IBMDataset).
+
+    Arms = the sub-datasets (num_tiers_per_shard is forced to 1; COS parquet has no per-doc length index for
+    length-tiers). Sampling weights live in a shared-memory tensor that the dataloader-agnostic ZPDLPController
+    writes every probe; SamplingDataset reads it on each doc-selection so the curriculum reaches every forked
+    worker. Probe batches are cached once from the train stream (v1). Reuses SoftenedZPDLPScheduler +
+    ZPDLPController and the train.py probe/freeze/checkpoint hooks unchanged (train.py resolves the controller
+    via train_dataloader_iterator.zpd_lp_controller or ZPDLPController.get_active()).
+    """
+    from .megatron.zpd_lp_dataset import SoftenedZPDLPScheduler, ZPDLPController
+
+    assert len(args.datasets) == 1
+    cfg = train_config(args.datasets[0].class_args)
+    cfg.set("batch_size", args.training_parameters.micro_batch_size)
+    cfg.set("seq_len", cfg.sequence_length)
+    cfg.set("checkpoint_interval", args.save_args.save_interval)
+    cfg.set("gradient_accumulation_steps", args.training_parameters.gradient_accumulation_steps)
+
+    zpd_cfg = args.zpd_lp_args
+    micro_batch_size = int(args.training_parameters.micro_batch_size)
+    sequence_length = int(cfg.sequence_length)
+    probe_steps = int(zpd_cfg.probe_steps)
+
+    # Arms = sub-datasets. num_tiers_per_shard>1 (intra-dataset length-tiers) is unsupported on COS (no .idx).
+    datasets, weights = parse_data_args(cfg.datasets, cfg.weights)
+    assert datasets is not None and len(datasets) >= 1, "ZPD+LP IBM path requires explicit datasets in class_args"
+    if weights is None:
+        weights = [1.0] * len(datasets)
+    assert len(weights) == len(datasets), f"weights ({len(weights)}) must match datasets ({len(datasets)})"
+    if int(zpd_cfg.num_tiers_per_shard) != 1:
+        log_rank_0(
+            logging.WARNING,
+            f"ZPD+LP on the COS stream supports num_tiers_per_shard=1 only (got {zpd_cfg.num_tiers_per_shard}); "
+            f"using 1 (arms = sub-datasets).",
+        )
+    arm_names = list(datasets)
+    _w_sum = float(sum(weights))
+    base_priors = [float(w) / _w_sum for w in weights]
+    num_arms = len(arm_names)
+    log_rank_0(
+        logging.INFO,
+        f"> building ZPD+LP curriculum ({num_arms} arms = sub-datasets): "
+        + ", ".join(f"{n}={p:.4f}" for n, p in zip(arm_names, base_priors)),
+    )
+
+    # Shared-memory live weights, created BEFORE the DataLoader forks its workers so all readers + the controller
+    # share one buffer. SamplingDataset reads it each doc-selection; the controller writes it each probe.
+    weights_shm = torch.tensor(base_priors, dtype=torch.float64).share_memory_()
+
+    # Training loader with the shm weights threaded into SamplingDataset.
+    train_dataloader = build_experimental_data_loader(cfg, tokenizer, weights_shm=weights_shm)
+
+    # Per-arm cached probe batches ([micro_batch_size, seq_len+1]), drawn once per DP rank (TP=1 => every rank
+    # is tp-first; the controller all-reduces per-arm stats across the DP group).
+    probe_batches_per_arm = _build_zpd_lp_probe_batches(cfg, tokenizer, arm_names, micro_batch_size, probe_steps)
+
+    scheduler = SoftenedZPDLPScheduler(arm_names=arm_names, base_priors=base_priors, cfg=zpd_cfg)
+    controller = ZPDLPController(
+        scheduler=scheduler,
+        weights_shm=weights_shm,
+        probe_batches_per_arm=probe_batches_per_arm,
+        micro_batch_size=micro_batch_size,
+        sequence_length=sequence_length,
+    )
+    if zpd_lp_state is not None:
+        controller.load_state_dict(zpd_lp_state)  # restores scheduler EMAs/weights + re-syncs shm
+    ZPDLPController.set_active(controller)
+
+    # train.py also looks for the controller as an attribute on the train iterator; attach it best-effort.
+    try:
+        train_dataloader.zpd_lp_controller = controller
+    except Exception:
+        pass
+
+    return train_dataloader, [], []
