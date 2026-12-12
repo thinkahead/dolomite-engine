@@ -1,3 +1,4 @@
+import bisect
 import csv
 import logging
 import math
@@ -1620,6 +1621,339 @@ def _build_zpd_lp_probe_batches(cfg, tokenizer, arm_names, micro_batch_size, pro
     return probe_batches_per_arm
 
 
+class TieredSamplingDataset(_WrapperDataset):
+    """ZPD+LP option (B): deficit-sampling over corpus x length-tier arms, with read-time tiering.
+
+    Like SamplingDataset (whichever arm is furthest below its target token share is served next), but a
+    document's tier is only known after it is pulled and its tokens counted. So this holds one per-corpus base
+    stream (deepcopied from the wrapped ScalableShardDataset, one per corpus subfolder -- exactly as
+    SamplingDataset forks per sub-dataset) plus per-(corpus, tier) look-ahead buffers of whole docs. On each
+    step it deficit-picks arm (corpus c, tier t) from the live shm weights; if buffer[c][t] is empty it pulls
+    whole docs from corpus c (reassembling chunks until the eos delimiter -> token length is free), routing each
+    into its tier buffer by bisect on the per-corpus token-length cutoffs, up to max_lookahead; on starvation it
+    falls back to the nearest non-empty tier of the same corpus. Whole docs (ending in eos) are yielded straight
+    to the downstream BufferDataset, which packs/splits them exactly as for the untiered stream.
+
+    State: tokens_seen (per arm) + each per-corpus base dataset's state (recursive, like SamplingDataset). Tier
+    buffers are intentionally NOT checkpointed -- precedent: BufferDataset drops its buffer on reshard; the
+    per-corpus ScalableShardDataset checkpoints its own doc position so no TRAINING data is re-seen, only a few
+    buffered docs are re-routed after a resume.
+    """
+
+    def __init__(
+        self,
+        datapath,
+        dataset,
+        delimiter_token,
+        corpus_names,
+        cutoffs,
+        num_tiers,
+        weights,
+        weights_shm=None,
+        max_lookahead=64,
+    ):
+        super().__init__(dataset)
+        self.datapath = datapath
+        self.delimiter = delimiter_token
+        self.corpus_names = list(corpus_names)
+        self.num_tiers = int(num_tiers)
+        self.cutoffs = {c: [int(x) for x in cutoffs[c]] for c in self.corpus_names}
+        self.cutoffs_list = [self.cutoffs[c] for c in self.corpus_names]
+        self.num_arms = len(self.corpus_names) * self.num_tiers
+        _s = float(sum(weights))
+        self.weights = [float(w) / _s for w in weights]
+        assert len(self.weights) == self.num_arms, f"weights {len(self.weights)} != arms {self.num_arms}"
+        self.weights_shm = weights_shm
+        if self.weights_shm is not None:
+            assert len(self.weights_shm) == self.num_arms, (
+                f"weights_shm length {len(self.weights_shm)} must match number of arms {self.num_arms}"
+            )
+        self.tokens_seen = [0] * self.num_arms
+        self.max_lookahead = int(max_lookahead)
+        self._starve_fallback = 0
+        self.corpus_data = []
+        self.state_params = ["tokens_seen"]
+
+    def _live_weights(self):
+        if self.weights_shm is not None:
+            return self.weights_shm.tolist()
+        return self.weights
+
+    def setup(self):
+        if not self.is_setup:
+            _StatefulDataset.setup(self)
+            self.corpus_data = []
+            for i, c in enumerate(self.corpus_names):
+                self.corpus_data.append(deepcopy(self.dataset))
+                self.corpus_data[-1].datapath = os.path.join(self.datapath, c)
+                self.corpus_data[-1].rank = self.rank
+                self.corpus_data[-1].worldsize = self.worldsize
+                self.corpus_data[-1].local_worldsize = self.local_worldsize
+                log_rank_0(
+                    logging.INFO,
+                    f"Worker {self.rank} assembled tiered corpus base for {c}, {i+1} of {len(self.corpus_names)}",
+                )
+            [d.setup() for d in self.corpus_data]
+
+    def _tier_of(self, c_idx, n):
+        return min(bisect.bisect_left(self.cutoffs_list[c_idx], n), self.num_tiers - 1)
+
+    def __iter__(self):
+        self.setup()
+        iters = [iter(d) for d in self.corpus_data]
+        delimiter = self.delimiter
+        num_tiers = self.num_tiers
+        ncorp = len(self.corpus_data)
+        # buffers[c][t] = list of whole-doc token lists (each ends in the eos delimiter)
+        buffers = [[[] for _ in range(num_tiers)] for _ in range(ncorp)]
+
+        def pull_doc(c_idx):
+            full = []
+            while True:
+                ch = next(iters[c_idx])  # ScalableShardDataset loops epochs forever -> no StopIteration
+                full.extend(ch)
+                if len(ch) > 0 and ch[-1] == delimiter:
+                    return full
+
+        while True:
+            weights = self._live_weights()
+            denom = sum(self.tokens_seen) + 1e-9
+            offs = [weights[a] - self.tokens_seen[a] / denom for a in range(self.num_arms)]
+            a = max((diff, i) for i, diff in enumerate(offs))[1]
+            c, t = divmod(a, num_tiers)
+
+            pulls = 0
+            while len(buffers[c][t]) == 0 and pulls < self.max_lookahead:
+                doc = pull_doc(c)
+                buffers[c][self._tier_of(c, len(doc))].append(doc)
+                pulls += 1
+
+            if len(buffers[c][t]) == 0:
+                # Starvation: serve the nearest non-empty tier of the same corpus (docs gathered during lookahead).
+                cand = [tt for tt in range(num_tiers) if buffers[c][tt]]
+                if not cand:
+                    doc = pull_doc(c)
+                    tt = self._tier_of(c, len(doc))
+                    buffers[c][tt].append(doc)
+                    cand = [tt]
+                t = min(cand, key=lambda tt: (abs(tt - t), tt))
+                a = c * num_tiers + t
+                self._starve_fallback += 1
+                if self._starve_fallback % 1000 == 1:
+                    log_rank_0(
+                        logging.INFO,
+                        f"ZPD+LP tiered: starvation fallback #{self._starve_fallback} "
+                        f"(corpus_idx={c} wanted tier -> served {t})",
+                    )
+
+            doc = buffers[c][t].pop(0)
+            self.tokens_seen[a] += len(doc)
+            yield doc
+
+    def state_dict(self):
+        self.setup()
+        out = {self.statename("tiered_corpus_states"): [d.state_dict() for d in self.corpus_data]}
+        out.update(_StatefulDataset.state_dict(self))
+        return out
+
+    def load_state_dict(self, state_dicts, sharded_input=False):
+        self.setup()
+        sharded_dicts = _StatefulDataset.load_state_dict(self, state_dicts, sharded_input)
+        for i, subdata in enumerate(self.corpus_data):
+            subdata.load_worldsize = self.load_worldsize
+            subdata.load_state_dict(
+                [sd[self.statename("tiered_corpus_states")][i] for sd in sharded_dicts],
+                True,
+            )
+        return sharded_dicts
+
+
+def build_tiered_experimental_data_loader(cfg, tokenizer: TOKENIZER_TYPE, cutoffs, num_tiers, weights_shm=None):
+    """Like build_experimental_data_loader but routes docs into corpus x length-tier arms via
+    TieredSamplingDataset (ZPD+LP option B). Separate function so the default loader stays byte-identical."""
+    datasets, weights = parse_data_args(cfg.datasets, cfg.weights)
+
+    def causal_lm(data_seq, prompt_len=0):
+        return torch.LongTensor(data_seq)
+
+    droplist = [int(x.strip()) for x in cfg.drop_tokens.split(",") if len(x.strip()) > 0]
+    droplist = droplist + [cfg.bos_token, cfg.eos_token]
+    filehandler = _build_filehandler(cfg, tokenizer)
+
+    data = StreamingDocDataset(
+        cfg.dataset_path,
+        ProcessGroupManager.get_data_parallel_rank(),
+        ProcessGroupManager.get_data_parallel_world_size(),
+        filehandler,
+        cfg.eos_token,
+        bos_token=None if cfg.bos_token == -1 else cfg.bos_token,
+        strip_tokens=set(droplist),
+        min_length=3,
+        seed=42,
+    )
+    data = ScalableShardDataset(
+        data,
+        cfg.eos_token,
+        n_logical_shards=cfg.logical_shards,
+    )
+    # Equal-split corpus priors across tiers to seed the static weights (controller adapts from here).
+    cw = weights if weights is not None else [1.0] * len(datasets)
+    _s = float(sum(cw))
+    cw = [w / _s for w in cw]
+    arm_w = []
+    for w in cw:
+        arm_w.extend([w / num_tiers] * num_tiers)
+    _a = float(sum(arm_w))
+    arm_w = [w / _a for w in arm_w]
+
+    data = TieredSamplingDataset(
+        cfg.dataset_path,
+        data,
+        cfg.eos_token,
+        corpus_names=datasets,
+        cutoffs=cutoffs,
+        num_tiers=num_tiers,
+        weights=arm_w,
+        weights_shm=weights_shm,
+    )
+    data = BufferDataset(
+        data,
+        cfg.seq_len + 1,
+        pack_hard=True,
+    )
+    data = PreloadBufferDataset(data, 10000)
+    data = PreprocessDataset(data, causal_lm)
+    if cfg.enable_checkpoint and not cfg.checkpoint_model_weights_only:
+        data = CheckpointDataset(
+            data,
+            cfg.checkpoint_folder,
+            cfg.checkpoint_interval,
+            cfg.batch_size * cfg.gradient_accumulation_steps / max(1, cfg.num_workers),
+        )
+    return iter(torch.utils.data.DataLoader(data, num_workers=cfg.num_workers, batch_size=cfg.batch_size))
+
+
+def _corpus_chunk_source(cfg, tokenizer, corpus, rank=None, worldsize=None, n_logical_shards=None):
+    """Fresh single-corpus chunk stream (StreamingDocDataset->ScalableShardDataset->SamplingDataset[corpus]),
+    built identically to the training base, used for cutoff sampling and per-(corpus,tier) probe building.
+    Pass rank=0, worldsize=1 to make the sample identical on every DP rank (needed so tier cutoffs -- and hence
+    arm definitions -- match cluster-wide without cross-rank comms)."""
+    droplist = [int(x.strip()) for x in cfg.drop_tokens.split(",") if len(x.strip()) > 0]
+    droplist = droplist + [cfg.bos_token, cfg.eos_token]
+    filehandler = _build_filehandler(cfg, tokenizer)
+    r = ProcessGroupManager.get_data_parallel_rank() if rank is None else rank
+    w = ProcessGroupManager.get_data_parallel_world_size() if worldsize is None else worldsize
+    data = StreamingDocDataset(
+        cfg.dataset_path,
+        r,
+        w,
+        filehandler,
+        cfg.eos_token,
+        bos_token=None if cfg.bos_token == -1 else cfg.bos_token,
+        strip_tokens=set(droplist),
+        min_length=3,
+        seed=42,
+    )
+    nls = cfg.logical_shards if n_logical_shards is None else n_logical_shards
+    data = ScalableShardDataset(data, cfg.eos_token, n_logical_shards=nls)
+    data = SamplingDataset(cfg.dataset_path, data, cfg.eos_token, datasets=[corpus], weights=[1.0])
+    return data
+
+
+def _iter_whole_docs(chunk_iter, delimiter):
+    """Reassemble a chunk stream into whole-doc token lists (each ending in the eos delimiter)."""
+    full = []
+    for ch in chunk_iter:
+        full.extend(ch)
+        if len(ch) > 0 and ch[-1] == delimiter:
+            yield full
+            full = []
+
+
+def _compute_corpus_length_cutoffs(cfg, tokenizer, corpora, num_tiers, max_docs=3000):
+    """Per-corpus token-length tier cutoffs (the num_tiers-ile boundaries) from a one-time bounded sample drawn
+    with the SAME tokenizer/handler as training. Forced to rank 0 / worldsize 1 so every DP rank computes
+    identical cutoffs. Returns {corpus: [cut_1, ..., cut_{num_tiers-1}]} in token units."""
+    import numpy as np
+
+    pcts = [100.0 * k / num_tiers for k in range(1, num_tiers)]
+    out = {}
+    for c in corpora:
+        # n_logical_shards=1 -> StreamingDocDataset walks docs in file order (sequential shard opens),
+        # avoiding the random-logical-shard-per-doc COS parquet thrash that worldsize=1 otherwise triggers.
+        src = _corpus_chunk_source(cfg, tokenizer, c, rank=0, worldsize=1, n_logical_shards=1)
+        lens = []
+        for full in _iter_whole_docs(iter(src), cfg.eos_token):
+            lens.append(len(full))
+            if len(lens) >= max_docs:
+                break
+        if len(lens) < max(8, num_tiers):
+            out[c] = list(range(1, num_tiers))  # degenerate: never route all to one tier
+        else:
+            arr = np.asarray(lens, dtype=np.int64)
+            out[c] = [int(x) for x in np.percentile(arr, pcts)]
+        log_rank_0(
+            logging.INFO,
+            f"ZPD+LP tier cutoffs[{c}]: sampled {len(lens)} docs, cutoffs(tokens)={out[c]}",
+        )
+    return out
+
+
+def _build_zpd_lp_tiered_probe_batches(cfg, tokenizer, corpora, cutoffs, num_tiers, micro_batch_size, probe_steps):
+    """Per-(corpus, tier) cached probe batches [micro_batch_size, seq_len+1]: pull whole docs from a single-corpus
+    stream, route each by its tier, and pack each tier's docs (hard-pack, eos already in place) into fixed-length
+    sequences. Returned in the arm_names order [c::t0, c::t1, ...] the controller expects."""
+    need = int(cfg.seq_len) + 1
+    delimiter = cfg.eos_token
+    target = probe_steps * micro_batch_size
+    arm_batches_by_name = {}
+    for c in corpora:
+        cuts = [int(x) for x in cutoffs[c]]
+        tier_seqs = [[] for _ in range(num_tiers)]
+        tier_buf = [[] for _ in range(num_tiers)]
+        gen = _iter_whole_docs(iter(_corpus_chunk_source(cfg, tokenizer, c)), delimiter)
+        cap = target * num_tiers * 200 + 10000  # defensive: bound docs pulled if a tier is scarce
+        pulled = 0
+        while not all(len(tier_seqs[t]) >= target for t in range(num_tiers)) and pulled < cap:
+            full = next(gen)
+            pulled += 1
+            t = min(bisect.bisect_left(cuts, len(full)), num_tiers - 1)
+            tier_buf[t].extend(full)
+            while len(tier_buf[t]) >= need:
+                tier_seqs[t].append(tier_buf[t][:need])
+                tier_buf[t] = tier_buf[t][need:]
+        # Fill any short tier so every arm has probe_steps full batches (borrow nearest non-empty tier).
+        for t in range(num_tiers):
+            if len(tier_seqs[t]) < target:
+                donors = sorted(
+                    (tt for tt in range(num_tiers) if tier_seqs[tt]),
+                    key=lambda tt: (abs(tt - t), tt),
+                )
+                pool = tier_seqs[t][:] or (tier_seqs[donors[0]][:] if donors else [])
+                k = 0
+                while len(tier_seqs[t]) < target and pool:
+                    tier_seqs[t].append(pool[k % len(pool)])
+                    k += 1
+                log_rank_0(
+                    logging.WARNING,
+                    f"ZPD+LP tiered probe: arm '{c}::t{t}' short ({len(tier_seqs[t])}/{target} after pull={pulled}); "
+                    f"padded by cycling available sequences.",
+                )
+        for t in range(num_tiers):
+            name = f"{c}::t{t}"
+            batches = [
+                torch.tensor(tier_seqs[t][b * micro_batch_size : (b + 1) * micro_batch_size], dtype=torch.long)
+                for b in range(probe_steps)
+            ]
+            arm_batches_by_name[name] = batches
+            log_rank_0(
+                logging.INFO,
+                f"ZPD+LP tiered probe: cached {probe_steps} x {tuple(batches[0].shape)} batches for arm '{name}'",
+            )
+    arm_names = [f"{c}::t{t}" for c in corpora for t in range(num_tiers)]
+    return [arm_batches_by_name[n] for n in arm_names]
+
+
 def get_zpd_lp_ibm_dataloaders(args, tokenizer, zpd_lp_state=None):
     """ZPD+LP auto-curriculum over the COS / on-the-fly-tokenization stream (FSDPDataset / IBMDataset).
 
@@ -1650,32 +1984,53 @@ def get_zpd_lp_ibm_dataloaders(args, tokenizer, zpd_lp_state=None):
     if weights is None:
         weights = [1.0] * len(datasets)
     assert len(weights) == len(datasets), f"weights ({len(weights)}) must match datasets ({len(datasets)})"
-    if int(zpd_cfg.num_tiers_per_shard) != 1:
-        log_rank_0(
-            logging.WARNING,
-            f"ZPD+LP on the COS stream supports num_tiers_per_shard=1 only (got {zpd_cfg.num_tiers_per_shard}); "
-            f"using 1 (arms = sub-datasets).",
-        )
-    arm_names = list(datasets)
+    num_tiers = int(zpd_cfg.num_tiers_per_shard)
+    corpora = list(datasets)
     _w_sum = float(sum(weights))
-    base_priors = [float(w) / _w_sum for w in weights]
-    num_arms = len(arm_names)
-    log_rank_0(
-        logging.INFO,
-        f"> building ZPD+LP curriculum ({num_arms} arms = sub-datasets): "
-        + ", ".join(f"{n}={p:.4f}" for n, p in zip(arm_names, base_priors)),
-    )
+    corpus_priors = [float(w) / _w_sum for w in weights]
 
-    # Shared-memory live weights, created BEFORE the DataLoader forks its workers so all readers + the controller
-    # share one buffer. SamplingDataset reads it each doc-selection; the controller writes it each probe.
-    weights_shm = torch.tensor(base_priors, dtype=torch.float64).share_memory_()
-
-    # Training loader with the shm weights threaded into SamplingDataset.
-    train_dataloader = build_experimental_data_loader(cfg, tokenizer, weights_shm=weights_shm)
-
-    # Per-arm cached probe batches ([micro_batch_size, seq_len+1]), drawn once per DP rank (TP=1 => every rank
-    # is tp-first; the controller all-reduces per-arm stats across the DP group).
-    probe_batches_per_arm = _build_zpd_lp_probe_batches(cfg, tokenizer, arm_names, micro_batch_size, probe_steps)
+    if num_tiers <= 1:
+        # ---- arms = sub-datasets (default COS path; unchanged) ----
+        arm_names = list(corpora)
+        base_priors = list(corpus_priors)
+        num_arms = len(arm_names)
+        log_rank_0(
+            logging.INFO,
+            f"> building ZPD+LP curriculum ({num_arms} arms = sub-datasets): "
+            + ", ".join(f"{n}={p:.4f}" for n, p in zip(arm_names, base_priors)),
+        )
+        # Shared-memory live weights, created BEFORE the DataLoader forks its workers so all readers + the
+        # controller share one buffer. SamplingDataset reads it each doc-selection; the controller writes it each probe.
+        weights_shm = torch.tensor(base_priors, dtype=torch.float64).share_memory_()
+        # Training loader with the shm weights threaded into SamplingDataset.
+        train_dataloader = build_experimental_data_loader(cfg, tokenizer, weights_shm=weights_shm)
+        # Per-arm cached probe batches ([micro_batch_size, seq_len+1]), drawn once per DP rank (TP=1 => every rank
+        # is tp-first; the controller all-reduces per-arm stats across the DP group).
+        probe_batches_per_arm = _build_zpd_lp_probe_batches(cfg, tokenizer, arm_names, micro_batch_size, probe_steps)
+    else:
+        # ---- arms = corpus x length-tier (option B: read-time tiering) ----
+        cutoffs = _compute_corpus_length_cutoffs(cfg, tokenizer, corpora, num_tiers)
+        arm_names = [f"{c}::t{t}" for c in corpora for t in range(num_tiers)]
+        base_priors = []
+        for cp in corpus_priors:
+            base_priors.extend([cp / num_tiers] * num_tiers)
+        _bp = float(sum(base_priors))
+        base_priors = [p / _bp for p in base_priors]
+        num_arms = len(arm_names)
+        log_rank_0(
+            logging.INFO,
+            f"> building ZPD+LP curriculum ({num_arms} arms = corpus x tier, num_tiers={num_tiers}): "
+            + ", ".join(f"{n}={p:.4f}" for n, p in zip(arm_names, base_priors)),
+        )
+        for c in corpora:
+            log_rank_0(logging.INFO, f">   tier cutoffs[{c}] (tokens) = {cutoffs[c]}")
+        weights_shm = torch.tensor(base_priors, dtype=torch.float64).share_memory_()
+        train_dataloader = build_tiered_experimental_data_loader(
+            cfg, tokenizer, cutoffs, num_tiers, weights_shm=weights_shm
+        )
+        probe_batches_per_arm = _build_zpd_lp_tiered_probe_batches(
+            cfg, tokenizer, corpora, cutoffs, num_tiers, micro_batch_size, probe_steps
+        )
 
     scheduler = SoftenedZPDLPScheduler(arm_names=arm_names, base_priors=base_priors, cfg=zpd_cfg)
     controller = ZPDLPController(
