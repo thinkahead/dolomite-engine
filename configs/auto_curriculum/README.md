@@ -4,10 +4,12 @@ This document explains how the **Softened Zone-of-Proximal-Development + Learnin
 
 1. **350M `bpe_cl100k` — WSD Static-Blend Baseline:** `configs/auto_curriculum/ac_350M_bpe_cl100k_wsd.yml`
 2. **350M `bpe_cl100k` — WSD + Softened `ZPD+LP`:** `configs/auto_curriculum/ac_350M_bpe_cl100k_zpd_lp.yml`
-3. **350M `compact4k_conv_s1` — WSD Static-Blend Baseline:** `configs/auto_curriculum/ac_350M_compact4k_conv_s1_wsd.yml`
-4. **350M `compact4k_conv_s1` — WSD + Softened `ZPD+LP`:** `configs/auto_curriculum/ac_350M_compact4k_conv_s1_zpd_lp.yml`
+3. **350M `bpe_cl100k` — WSD + Softened `ZPD+LP` + 2-Level Task Cross-Talk:** `configs/auto_curriculum/ac_350M_bpe_cl100k_zpd_lp_crosstalk.yml`
+4. **350M `compact4k_conv_s1` — WSD Static-Blend Baseline:** `configs/auto_curriculum/ac_350M_compact4k_conv_s1_wsd.yml`
+5. **350M `compact4k_conv_s1` — WSD + Softened `ZPD+LP`:** `configs/auto_curriculum/ac_350M_compact4k_conv_s1_zpd_lp.yml`
+6. **350M `compact4k_conv_s1` — WSD + Softened `ZPD+LP` + 2-Level Task Cross-Talk:** `configs/auto_curriculum/ac_350M_compact4k_conv_s1_zpd_lp_crosstalk.yml`
 
-*(Ported 400M anchor configs are also provided in `configs/learned_tokenizer/lt_400M_{bpe_cl100k,compact4k_conv_s1}.yml`.)*
+*(Ported 400M anchor configs are also provided in `configs/learned_tokenizer/lt_400M_{bpe_cl100k,compact4k_conv_s1}.yml`, and the 64-Cluster Semantic + Proxy `nats/byte` + Task Cross-Talk extension lives in `experiments/auto-curriculum/`.)*
 
 ---
 
@@ -86,6 +88,15 @@ Because $f_i(t)$ is measured in absolute nats and clamped to $[0, 1]$, small flu
    $$c_i = \min\!\big(\texttt{max\_arm\_abs\_cap},\; \max(\pi_i,\; \texttt{max\_arm\_weight\_mult}\cdot \pi_i)\big) \qquad (\text{defaults: } 0.65,\; 2.5\times)$$
    Arms exceeding $c_i$ are clamped to $c_i$ and excess mass is redistributed proportionally across uncapped arms until convergence. Because uncapped arms are only scaled upward ($\ge 1\times$), **every arm strictly satisfies $\varepsilon\,\pi_i \le w_i(t) \le c_i$** throughout training.
 
+#### Optional 2-Level Hierarchical Task Cross-Talk (`enable_task_crosstalk: true`)
+When pretraining across distinct macro domains that differ in shard count and developmental readiness—such as `granite-4-cmix-FULL` (`0.35 web-nemotron-cc-hq-p2_0 + 0.35 web-nemotron-cc-hq-p2_1 + 0.15 megamath-web-pro_0 + 0.15 finemath-3plus-rewritten_0`)—setting `enable_task_crosstalk: true` activates a **2-level hierarchical curriculum** (adapted from `projects/minion` `cross_task_zpd_lp`):
+1. **Canonical Task Grouping (`infer_macro_task_group`):** Multi-shard splits of the same corpus are automatically merged into canonical macro tasks (`web-nemotron-cc-hq-p2` at $\Pi_{\text{web}} = 0.70$, `megamath-web-pro` at $\Pi_{\text{megamath}} = 0.15$, `finemath-3plus-rewritten` at $\Pi_{\text{finemath}} = 0.15$; or `corpus::t* -> corpus` on COS `IBMDataset`), or explicitly overridden via `macro_groups`.
+2. **Level 1 — Intra-Task Tier Allocation $P(i \mid g)$:** Within each macro task $g$, sub-arms $i \in \mathcal{A}_g$ compete via within-group normalized `ZPD + LP + Forgetting`, prior-tilted around $\pi_i / \Pi_g$ with `exploration_floor` and water-filling caps.
+3. **Level 2 — Cross-Task Frontier Allocation $P(g)$:** Across macro tasks $g \in \{1, \dots, G\}$, each task summarizes its active frontier learnability:
+   $$\text{ZPD}_{\text{front}}(g) = \sum_{i \in \mathcal{A}_g} P(i \mid g)\,z_i(t), \qquad \text{LP}_{\text{front}}(g) = \frac{1}{2}\sum_{i \in \mathcal{A}_g} P(i \mid g)\,\bar{\Delta}_i(t) + \frac{1}{2}\max_{i \in \mathcal{A}_g}\bar{\Delta}_i(t), \qquad \text{Forget}_{\max}(g) = \max_{i \in \mathcal{A}_g} f_i(t)$$
+   (damping $\text{ZPD}_{\text{front}}(g)$ by `pre_zpd_damping` when a task's competence is still below `pre_zpd_competence_threshold` with near-zero LP). Prior-tilted Boltzmann weights around $\Pi_g$ (`crosstalk_temperature: 0.45`) are mixed with `crosstalk_exploration_floor: 0.20` and water-fill capped by `max_macro_weight_mult: 2.0`, yielding final hierarchical weights $w_i(t) = P(g(i)) \cdot P(i \mid g(i))$.
+   - Early in pretraining, foundational web prose + accessible `finemath` expand while harder `megamath` is pre-ZPD; mid-training, as web prose plateaus and mathematical derivations enter the `[0.15, 0.85]` ZPD band with steep relative LP, total math share (`finemath + megamath`) smoothly expands from `30%` up to `45%–60%` while `forgetting` + `crosstalk_exploration_floor` protect web perplexity.
+
 ---
 
 ### 1.4 Distributed Runtime, Shared-Memory Workers & Checkpointing
@@ -118,6 +129,21 @@ Because $f_i(t)$ is measured in absolute nats and clamped to $[0, 1]$, small flu
 | `max_arm_abs_cap` | `float` | `0.65` | Absolute upper cap on any single arm's sampling probability |
 | `use_prior_weights` | `bool` | `true` | Tilt softmax and floor around corpus token-mass priors $\pi_i$ (`false` = uniform $1/M$) |
 | `freeze_during_lr_decay` | `bool` | `false` | Freeze sampling weights once `global_step > num_warmup_steps + num_constant_steps` (`true` in 350M configs) |
+| `enable_task_crosstalk` | `bool` | `false` | Enable 2-level hierarchical Task Cross-Talk across canonical macro task/domain groups |
+| `macro_groups` | `list[str] \| null` | `null` | Optional explicit macro task group per arm (auto-inferred via `infer_macro_task_group` when `null`) |
+| `crosstalk_temperature` | `float` | `0.45` | Macro-task Boltzmann softmax temperature $\tau_{\text{ct}}$ |
+| `crosstalk_exploration_floor` | `float` | `0.20` | Minimum macro-task prior-anchored fraction $\varepsilon_{\text{ct}}$ |
+| `max_macro_weight_mult` / `max_macro_abs_cap` | `float` | `2.0` / `0.85` | Water-filling macro-task cap $P(g) \le \min(\text{abs\_cap},\; \text{mult}\cdot\Pi_g)$ |
+| `arm_ref_losses` | `list[float] \| null` | `null` | Optional per-arm reference/proxy NLL floors for `zpd_mode: "excess_nll"` |
+| `cluster_index_dir` | `str \| null` | `null` | Optional 64-cluster semantic router + proxy-floor index dir for COS/Parquet `FSDPDataset` / `IBMDataset` (`0` PVC shard files, `0` GPU proxy) |
+| `apply_cluster_quality_mult` | `bool` | `true` | Apply within-shard RHO-1/Mindermann `quality_mult` from `cluster64_proxy_meta.json` when `cluster_index_dir` is set |
+| `use_cluster_ref_floors` | `bool` | `true` | Auto-populate `arm_ref_losses` + `zpd_mode: "excess_nll"` from `cluster64_proxy_meta.json` `ref_nats_per_byte` floors on COS `strata` |
+
+### 1.6 Matched 6-Policy Benchmark on `granite-4-cmix-FULL` (`Web + MegaMath + FineMath`)
+
+On a matched H200 `granite-4-cmix-FULL` pretraining benchmark (`84.94M` GPT, `600` steps = `9.83M` tokens/arm, WSD schedule, identical initial weights):
+- **Zero-Proxy Task Cross-Talk (`dolomite_crosstalk12`, `enable_task_crosstalk: true`):** Automatically orders pedagogical `FineMath-3+` (`28.3%`) ahead of harder `MegaMath-Web-Pro` (`22.3%`) while preserving `49.5%` `Web`, lowering equal-task `Macro-3 BPB` (`2.0888 -> 2.0568`) and `Math Mean BPB` (`2.1343 -> 2.0720`) without collapsing `Web` (unlike uniform-`1/M` raw-NLL bucketing, which starves `Web` to `15.8%` and degrades blended PPL by `+6.5%`).
+- **Semantic Clusters + `400M@32B` Proxy `nats/byte` + Task Cross-Talk (`experiments/auto-curriculum/configs/ac_350M_bpe_cl100k_clustered64_crosstalk.yml`):** Achieves **`1.9224` blended BPB (`340.3` PPL, `-29.0%` PPL vs. static `479.1` and `-19.7%` vs. siloed `423.8`)**, winning across every domain simultaneously (`Web: 1.9977 -> 1.9075`, `FineMath: 2.1789 -> 1.9879`, `MegaMath: 2.0897 -> 1.9267`). See `experiments/auto-curriculum/README.md` (Section 5.5) for full details.
 
 ---
 
@@ -178,13 +204,15 @@ Before launching full 32B-token production runs under your own account, update `
 
 ### Step 1: Launch on BlueVela SLURM (`gpu-low` or `gpu-mid`, `--account=slurm_grp_ebm`)
 ```bash
-# 1. 350M cl100k BPE — WSD Static Baseline vs. Softened ZPD+LP (8 GPUs each)
+# 1. 350M cl100k BPE — WSD Static Baseline vs. Softened ZPD+LP vs. ZPD+LP + Task Cross-Talk (8 GPUs each)
 scripts/bluevela/submit_vela.sh configs/auto_curriculum/ac_350M_bpe_cl100k_wsd.yml 8 1 gpu-low
 scripts/bluevela/submit_vela.sh configs/auto_curriculum/ac_350M_bpe_cl100k_zpd_lp.yml 8 1 gpu-low
+scripts/bluevela/submit_vela.sh configs/auto_curriculum/ac_350M_bpe_cl100k_zpd_lp_crosstalk.yml 8 1 gpu-low
 
-# 2. 350M Compact-4k Conv (s=1) — WSD Static Baseline vs. Softened ZPD+LP (8 GPUs each)
+# 2. 350M Compact-4k Conv (s=1) — WSD Static Baseline vs. Softened ZPD+LP vs. ZPD+LP + Task Cross-Talk (8 GPUs each)
 scripts/bluevela/submit_vela.sh configs/auto_curriculum/ac_350M_compact4k_conv_s1_wsd.yml 8 1 gpu-low
 scripts/bluevela/submit_vela.sh configs/auto_curriculum/ac_350M_compact4k_conv_s1_zpd_lp.yml 8 1 gpu-low
+scripts/bluevela/submit_vela.sh configs/auto_curriculum/ac_350M_compact4k_conv_s1_zpd_lp_crosstalk.yml 8 1 gpu-low
 ```
 - `scripts/bluevela/pretrain_vela.sbatch` sets `#SBATCH --requeue` and resumes automatically from `latest_checkpointed_iteration.json` if preempted on `gpu-low` (while starting cleanly from iteration 0 when `save_path` is empty).
 - If running on fewer than 8 GPUs (e.g., 4 or 2 GPUs), set `AUTO_SCALE_GA=1` before calling `submit_vela.sh` to scale `gradient_accumulation_steps` automatically and preserve the exact global token batch size.

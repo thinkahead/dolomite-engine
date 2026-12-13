@@ -1,0 +1,279 @@
+# 350M cl100k BPE — 64-Cluster Semantic + Proxy (`nats/byte`) + 2-Level Task Cross-Talk `ZPD+LP` Auto-Curriculum
+# Architecture: Matched 354.45M (15L, d=1024, I=4096 SwiGLU) `gpt_base` model, WSD schedule (61,070 steps = 32B tokens), lr=0.0011.
+# Unifies:
+#   1. Within-task 64-cluster semantic partitioning (`BAAI/bge-small-en-v1.5`) + within-shard `quality_mult` anti-junk prior
+#   2. Noise-cancelled proxy excess-`nats/byte` ZPD+LP (`lt_400M_bpe_cl100k` or `lt_400M_compact4k_conv_s1`)
+#   3. 2-Level Task Cross-Talk (`enable_task_crosstalk: true`) across `web-nemotron-cc-hq-p2`, `megamath-web-pro`, and `finemath-3plus-rewritten`
+#
+# Launch on BlueVela (8 GPUs):
+#   experiments/auto-curriculum/scripts/submit_350M_clustered64_vela.sh \
+#       experiments/auto-curriculum/configs/ac_350M_bpe_cl100k_clustered64_crosstalk.yml 8 1 gpu-low
+
+datasets:
+- class_name: MegatronDataset
+  data_name: Megatron
+  data_sampling_ratio: 1
+  class_args:
+    eval_steps: 4
+    data_cache_path: /proj/dmfexp/nima/.cache/megatron_ac_350M/ac_350M_bpe_cl100k_clustered64_crosstalk
+    data_path:
+    - 0.35
+    - /proj/dmfexp/datasets-shared/granite-4-cmix-FULL/web-nemotron-cc-hq-p2_0
+    - 0.35
+    - /proj/dmfexp/datasets-shared/granite-4-cmix-FULL/web-nemotron-cc-hq-p2_1
+    - 0.15
+    - /proj/dmfexp/datasets-shared/granite-4-cmix-FULL/megamath-web-pro_0
+    - 0.15
+    - /proj/dmfexp/datasets-shared/granite-4-cmix-FULL/finemath-3plus-rewritten_0
+    split: 99,0.5,0.5
+    sequence_length: 4096
+
+tokenizer_args:
+  tokenizer_name: /proj/dmfexp/datasets-shared/granite-4-cmix-FULL/tokenizers/granite-4.0-tiktoken
+
+model_args:
+  pretrained_config:
+    model_type: gpt_base
+    vocab_size: 100352
+    hidden_size: 1024
+    num_layers: 15
+    max_position_embeddings: 4096
+    normalization_function: rmsnorm
+    layer_norm_epsilon: 1.0e-05
+    position_embedding_type: rope
+    rope_theta: 10000
+    rope_scaling: null
+    rope_dim: 64
+    m_emb: null
+    m_width: null
+    m_residual: null
+    initializer_range: 0.02
+    init_method: normal
+    embedding_init_method: normal
+    use_depth_scaled_init: true
+    tie_word_embeddings: true
+    bos_token_id: 100257
+    eos_token_id: 100257
+    pad_token_id: 100256
+    bytes_per_token: 4.7473
+    sequence_mixer_blocks:
+    - sequence_mixer_type: softmax_attention
+      num_attention_heads: 16
+      num_key_value_heads: 16
+      add_bias: false
+    - sequence_mixer_type: softmax_attention
+      num_attention_heads: 16
+      num_key_value_heads: 16
+      add_bias: false
+    - sequence_mixer_type: softmax_attention
+      num_attention_heads: 16
+      num_key_value_heads: 16
+      add_bias: false
+    - sequence_mixer_type: softmax_attention
+      num_attention_heads: 16
+      num_key_value_heads: 16
+      add_bias: false
+    - sequence_mixer_type: softmax_attention
+      num_attention_heads: 16
+      num_key_value_heads: 16
+      add_bias: false
+    - sequence_mixer_type: softmax_attention
+      num_attention_heads: 16
+      num_key_value_heads: 16
+      add_bias: false
+    - sequence_mixer_type: softmax_attention
+      num_attention_heads: 16
+      num_key_value_heads: 16
+      add_bias: false
+    - sequence_mixer_type: softmax_attention
+      num_attention_heads: 16
+      num_key_value_heads: 16
+      add_bias: false
+    - sequence_mixer_type: softmax_attention
+      num_attention_heads: 16
+      num_key_value_heads: 16
+      add_bias: false
+    - sequence_mixer_type: softmax_attention
+      num_attention_heads: 16
+      num_key_value_heads: 16
+      add_bias: false
+    - sequence_mixer_type: softmax_attention
+      num_attention_heads: 16
+      num_key_value_heads: 16
+      add_bias: false
+    - sequence_mixer_type: softmax_attention
+      num_attention_heads: 16
+      num_key_value_heads: 16
+      add_bias: false
+    - sequence_mixer_type: softmax_attention
+      num_attention_heads: 16
+      num_key_value_heads: 16
+      add_bias: false
+    - sequence_mixer_type: softmax_attention
+      num_attention_heads: 16
+      num_key_value_heads: 16
+      add_bias: false
+    - sequence_mixer_type: softmax_attention
+      num_attention_heads: 16
+      num_key_value_heads: 16
+      add_bias: false
+    mlp_blocks:
+    - mlp_type: MLP
+      activation_function: swiglu
+      intermediate_size: 4096
+      add_bias: false
+    - mlp_type: MLP
+      activation_function: swiglu
+      intermediate_size: 4096
+      add_bias: false
+    - mlp_type: MLP
+      activation_function: swiglu
+      intermediate_size: 4096
+      add_bias: false
+    - mlp_type: MLP
+      activation_function: swiglu
+      intermediate_size: 4096
+      add_bias: false
+    - mlp_type: MLP
+      activation_function: swiglu
+      intermediate_size: 4096
+      add_bias: false
+    - mlp_type: MLP
+      activation_function: swiglu
+      intermediate_size: 4096
+      add_bias: false
+    - mlp_type: MLP
+      activation_function: swiglu
+      intermediate_size: 4096
+      add_bias: false
+    - mlp_type: MLP
+      activation_function: swiglu
+      intermediate_size: 4096
+      add_bias: false
+    - mlp_type: MLP
+      activation_function: swiglu
+      intermediate_size: 4096
+      add_bias: false
+    - mlp_type: MLP
+      activation_function: swiglu
+      intermediate_size: 4096
+      add_bias: false
+    - mlp_type: MLP
+      activation_function: swiglu
+      intermediate_size: 4096
+      add_bias: false
+    - mlp_type: MLP
+      activation_function: swiglu
+      intermediate_size: 4096
+      add_bias: false
+    - mlp_type: MLP
+      activation_function: swiglu
+      intermediate_size: 4096
+      add_bias: false
+    - mlp_type: MLP
+      activation_function: swiglu
+      intermediate_size: 4096
+      add_bias: false
+    - mlp_type: MLP
+      activation_function: swiglu
+      intermediate_size: 4096
+      add_bias: false
+
+tuning_args:
+  tuning_method: pretraining
+
+save_args:
+  save_path: /proj/dmfexp/nima/checkpoints/auto_curriculum_350M_32B/ac_350M_bpe_cl100k_clustered64_crosstalk
+  save_interval: 500
+  max_to_keep: 2
+  token_milestones_b:
+  - 4.0
+  - 8.0
+  - 16.0
+  - 24.0
+  - 28.0
+  - 31.97
+
+load_args:
+  load_path: /proj/dmfexp/nima/checkpoints/auto_curriculum_350M_32B/ac_350M_bpe_cl100k_clustered64_crosstalk
+
+logging_args:
+  log_interval: 10
+  wandb_args:
+    project: auto-curriculum-350m-32B
+    name: ac_350M_bpe_cl100k_clustered64_crosstalk
+
+training_parameters:
+  num_training_steps: 61070
+  eval_interval: 2000
+  eval_during_training: true
+  micro_batch_size: 4
+  gradient_accumulation_steps: 4
+  gradient_clipping: 1.0
+
+optimizer_args:
+  class_name: TorchAdamW
+  param_groups: configs/param-groups/normal.yml
+  class_args:
+    lr: 0.0011
+    weight_decay: 0.1
+    betas:
+    - 0.9
+    - 0.95
+    eps: 1.0e-08
+
+lr_scheduler_args:
+  lr_decay_style: cosine
+  lr_decay_factor: 0.1
+  num_warmup_steps: 2000
+  num_constant_steps: 52963
+  num_decay_steps: 6107
+
+mixed_precision_args:
+  dtype: bf16
+
+distributed_args:
+  fsdp_algorithm: 2
+  gradient_checkpointing_method: block
+  torch_compile: true
+  stage: 0
+
+clustered_proxy_zpd_args:
+  enabled: true
+  cluster_index_dir: /proj/dmfexp/nima/indices/granite_cmix_64cluster_proxy
+  auto_build_index_if_missing: true
+  total_clusters: 64
+  clusters_per_shard: [24, 24, 8, 8]
+  embedder_model_name: BAAI/bge-small-en-v1.5
+  proxy_model_address: /proj/dmfexp/nima/checkpoints/learned_tokenizer_32B/lt_400M_bpe_cl100k/unsharded_step61070
+  proxy_eval_mode: cached_cluster_floors
+  proxy_probe_stride: 2
+  offload_proxy_to_cpu: true
+  probe_interval: 250
+  probe_steps: 1
+  beta: 1.80
+  margin_nats_per_byte: 0.015
+  acc_band_low: 0.20
+  acc_band_high: 0.80
+  lp_ema_alpha: 0.50
+  lp_window_probes: 4
+  lp_weight: 1.0
+  zpd_weight: 1.2
+  forgetting_weight: 0.6
+  temperature: 0.45
+  exploration_floor: 0.15
+  max_arm_weight_mult: 3.0
+  quality_min_mult: 0.35
+  quality_max_mult: 1.15
+  preserve_shard_macro_budget: false
+  enable_task_crosstalk: true
+  canonicalize_shard_macro_groups: true
+  crosstalk_temperature: 0.40
+  crosstalk_exploration_floor: 0.20
+  max_macro_weight_mult: 2.0
+  max_macro_abs_cap: 0.85
+  crosstalk_lp_weight: 1.4
+  crosstalk_zpd_weight: 1.0
+  crosstalk_forgetting_weight: 1.6
+  use_prior_weights: true
+  freeze_during_lr_decay: true

@@ -399,6 +399,7 @@ def _maybe_compute_zpd_probe_score(
     ref_device = flat_logits.device if flat_logits is not None else flat_hidden.device
 
     zpd_sum = torch.zeros((), device=ref_device, dtype=torch.float32)
+    prob_sum = torch.zeros((), device=ref_device, dtype=torch.float32)
     valid_cnt = 0
 
     for start in range(0, n_total, chunk_tokens):
@@ -420,6 +421,7 @@ def _maybe_compute_zpd_probe_score(
             reduction="none",
         )
         p = torch.exp(-tok_nll[valid])
+        prob_sum = prob_sum + p.sum()
         in_band = (p >= band_low) & (p <= band_high)
         below = p < band_low
         z_in = 1.0 - 0.5 * ((p - mid) / half_w).square()
@@ -430,7 +432,9 @@ def _maybe_compute_zpd_probe_score(
         valid_cnt += n_v
 
     if valid_cnt == 0:
+        wrapper._last_zpd_mean_prob = torch.tensor(0.5, device=ref_device, dtype=torch.float32)
         return torch.zeros((), device=ref_device, dtype=torch.float32)
+    wrapper._last_zpd_mean_prob = (prob_sum / float(valid_cnt)).detach()
     return zpd_sum / float(valid_cnt)
 
 

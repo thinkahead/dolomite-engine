@@ -1,0 +1,303 @@
+# 350M cl100k BPE on COS-Streaming `strata` (`FSDPDataset`) — 64-Cluster Semantic + Proxy (`nats/byte`) + Task Cross-Talk
+# Architecture: Matched 354.45M (15L, d=1024, I=4096 SwiGLU) `gpt_base` model, WSD schedule (61,070 steps = 32B tokens), lr=0.0011.
+# Streams Parquet shards on-the-fly from IBM Cloud Object Storage (`LME_COS_STREAM=1` + `meta/counts.csv`, 0 PVC shard files)
+# and routes documents at read-time (~5 us/doc on CPU) into 64 semantic clusters (`SemanticClusterSamplingDataset`).
+#
+# Can be launched EITHER:
+#   1) Standalone full `nats/byte` controller (`train_clustered_proxy_zpd.py`, auto-builds index on Rank 0 if missing):
+#      LME_COS_STREAM=1 torchrun --nnodes=$NNODES --nproc_per_node=8 \
+#          experiments/auto-curriculum/train_clustered_proxy_zpd.py \
+#          --config experiments/auto-curriculum/configs/ac_350M_bpe_cl100k_cos_clustered64_crosstalk.yml
+#   2) Native `lm_engine.training.train` (set `zpd_lp_args.enabled: true` + `zpd_lp_args.cluster_index_dir` below
+#      after running `python experiments/auto-curriculum/scripts/build_64cluster_index.py --config ...` once).
+
+datasets:
+- class_name: FSDPDataset
+  data_name: cos_strata_granite_cmix
+  data_sampling_ratio: 1
+  class_args:
+    dataset_path: /mnt/pvc/cos_manifests/granite-4-cmix-FULL
+    datasets:
+    - web-nemotron-cc-hq-p2_0
+    - web-nemotron-cc-hq-p2_1
+    - megamath-web-pro_0
+    - finemath-3plus-rewritten_0
+    weights:
+    - 0.35
+    - 0.35
+    - 0.15
+    - 0.15
+    sequence_length: 4096
+    file_type: hf_parquet
+    col_name: contents
+    cos_stream: true
+    cos_bucket: granite-pretrain-datasets
+    cos_root: granite-4-cmix-FULL
+    cos_cache_dir: /tmp/lme_cos_cache
+    cos_keep: 2
+    bos_token: -1
+    eos_token: 100257
+    drop_tokens: ""
+    logical_shards: 2048
+    num_workers: 6
+    enable_checkpoint: true
+    checkpoint_model_weights_only: false
+    checkpoint_folder: /mnt/pvc/checkpoints/ac_350M_bpe_cl100k_cos_clustered64_crosstalk/dataloader_state
+
+tokenizer_args:
+  tokenizer_name: /proj/dmfexp/datasets-shared/granite-4-cmix-FULL/tokenizers/granite-4.0-tiktoken
+
+model_args:
+  pretrained_config:
+    model_type: gpt_base
+    vocab_size: 100352
+    hidden_size: 1024
+    num_layers: 15
+    max_position_embeddings: 4096
+    normalization_function: rmsnorm
+    layer_norm_epsilon: 1.0e-05
+    position_embedding_type: rope
+    rope_theta: 10000
+    rope_scaling: null
+    rope_dim: 64
+    m_emb: null
+    m_width: null
+    m_residual: null
+    initializer_range: 0.02
+    init_method: normal
+    embedding_init_method: normal
+    use_depth_scaled_init: true
+    tie_word_embeddings: true
+    bos_token_id: 100257
+    eos_token_id: 100257
+    pad_token_id: 100256
+    bytes_per_token: 4.7473
+    sequence_mixer_blocks:
+    - sequence_mixer_type: softmax_attention
+      num_attention_heads: 16
+      num_key_value_heads: 16
+      add_bias: false
+    - sequence_mixer_type: softmax_attention
+      num_attention_heads: 16
+      num_key_value_heads: 16
+      add_bias: false
+    - sequence_mixer_type: softmax_attention
+      num_attention_heads: 16
+      num_key_value_heads: 16
+      add_bias: false
+    - sequence_mixer_type: softmax_attention
+      num_attention_heads: 16
+      num_key_value_heads: 16
+      add_bias: false
+    - sequence_mixer_type: softmax_attention
+      num_attention_heads: 16
+      num_key_value_heads: 16
+      add_bias: false
+    - sequence_mixer_type: softmax_attention
+      num_attention_heads: 16
+      num_key_value_heads: 16
+      add_bias: false
+    - sequence_mixer_type: softmax_attention
+      num_attention_heads: 16
+      num_key_value_heads: 16
+      add_bias: false
+    - sequence_mixer_type: softmax_attention
+      num_attention_heads: 16
+      num_key_value_heads: 16
+      add_bias: false
+    - sequence_mixer_type: softmax_attention
+      num_attention_heads: 16
+      num_key_value_heads: 16
+      add_bias: false
+    - sequence_mixer_type: softmax_attention
+      num_attention_heads: 16
+      num_key_value_heads: 16
+      add_bias: false
+    - sequence_mixer_type: softmax_attention
+      num_attention_heads: 16
+      num_key_value_heads: 16
+      add_bias: false
+    - sequence_mixer_type: softmax_attention
+      num_attention_heads: 16
+      num_key_value_heads: 16
+      add_bias: false
+    - sequence_mixer_type: softmax_attention
+      num_attention_heads: 16
+      num_key_value_heads: 16
+      add_bias: false
+    - sequence_mixer_type: softmax_attention
+      num_attention_heads: 16
+      num_key_value_heads: 16
+      add_bias: false
+    - sequence_mixer_type: softmax_attention
+      num_attention_heads: 16
+      num_key_value_heads: 16
+      add_bias: false
+    mlp_blocks:
+    - mlp_type: MLP
+      activation_function: swiglu
+      intermediate_size: 4096
+      add_bias: false
+    - mlp_type: MLP
+      activation_function: swiglu
+      intermediate_size: 4096
+      add_bias: false
+    - mlp_type: MLP
+      activation_function: swiglu
+      intermediate_size: 4096
+      add_bias: false
+    - mlp_type: MLP
+      activation_function: swiglu
+      intermediate_size: 4096
+      add_bias: false
+    - mlp_type: MLP
+      activation_function: swiglu
+      intermediate_size: 4096
+      add_bias: false
+    - mlp_type: MLP
+      activation_function: swiglu
+      intermediate_size: 4096
+      add_bias: false
+    - mlp_type: MLP
+      activation_function: swiglu
+      intermediate_size: 4096
+      add_bias: false
+    - mlp_type: MLP
+      activation_function: swiglu
+      intermediate_size: 4096
+      add_bias: false
+    - mlp_type: MLP
+      activation_function: swiglu
+      intermediate_size: 4096
+      add_bias: false
+    - mlp_type: MLP
+      activation_function: swiglu
+      intermediate_size: 4096
+      add_bias: false
+    - mlp_type: MLP
+      activation_function: swiglu
+      intermediate_size: 4096
+      add_bias: false
+    - mlp_type: MLP
+      activation_function: swiglu
+      intermediate_size: 4096
+      add_bias: false
+    - mlp_type: MLP
+      activation_function: swiglu
+      intermediate_size: 4096
+      add_bias: false
+    - mlp_type: MLP
+      activation_function: swiglu
+      intermediate_size: 4096
+      add_bias: false
+    - mlp_type: MLP
+      activation_function: swiglu
+      intermediate_size: 4096
+      add_bias: false
+
+tuning_args:
+  tuning_method: pretraining
+
+save_args:
+  save_path: /mnt/pvc/checkpoints/ac_350M_bpe_cl100k_cos_clustered64_crosstalk
+  save_interval: 500
+  max_to_keep: 2
+
+load_args:
+  load_path: /mnt/pvc/checkpoints/ac_350M_bpe_cl100k_cos_clustered64_crosstalk
+
+logging_args:
+  log_interval: 10
+  wandb_args:
+    project: auto-curriculum-350m-32B
+    name: ac_350M_bpe_cl100k_cos_clustered64_crosstalk
+
+training_parameters:
+  num_training_steps: 61070
+  eval_interval: 2000
+  eval_during_training: false
+  micro_batch_size: 4
+  gradient_accumulation_steps: 4
+  gradient_clipping: 1.0
+
+optimizer_args:
+  class_name: TorchAdamW
+  param_groups: configs/param-groups/normal.yml
+  class_args:
+    lr: 0.0011
+    weight_decay: 0.1
+    betas:
+    - 0.9
+    - 0.95
+    eps: 1.0e-08
+
+lr_scheduler_args:
+  lr_decay_style: cosine
+  lr_decay_factor: 0.1
+  num_warmup_steps: 2000
+  num_constant_steps: 52963
+  num_decay_steps: 6107
+
+mixed_precision_args:
+  dtype: bf16
+
+distributed_args:
+  fsdp_algorithm: 2
+  gradient_checkpointing_method: block
+  torch_compile: true
+  stage: 0
+
+# Native `lm_engine.training.train` option (disabled automatically when running `train_clustered_proxy_zpd.py`):
+zpd_lp_args:
+  enabled: false
+  cluster_index_dir: /mnt/pvc/indices/granite_cmix_64cluster_proxy
+  apply_cluster_quality_mult: true
+  use_cluster_ref_floors: true
+  probe_interval: 250
+  probe_steps: 1
+  enable_task_crosstalk: true
+  crosstalk_temperature: 0.40
+  crosstalk_exploration_floor: 0.20
+  max_macro_weight_mult: 2.0
+  freeze_during_lr_decay: true
+
+# Standalone `train_clustered_proxy_zpd.py` full `nats/byte` controller:
+clustered_proxy_zpd_args:
+  enabled: true
+  cluster_index_dir: /mnt/pvc/indices/granite_cmix_64cluster_proxy
+  auto_build_index_if_missing: true
+  total_clusters: 64
+  clusters_per_shard: [24, 24, 8, 8]
+  embedder_model_name: BAAI/bge-small-en-v1.5
+  proxy_model_address: /proj/dmfexp/nima/checkpoints/learned_tokenizer_32B/lt_400M_bpe_cl100k/unsharded_step61070
+  proxy_eval_mode: cached_cluster_floors
+  proxy_probe_stride: 2
+  offload_proxy_to_cpu: true
+  probe_interval: 250
+  probe_steps: 1
+  beta: 1.80
+  margin_nats_per_byte: 0.015
+  acc_band_low: 0.20
+  acc_band_high: 0.80
+  lp_ema_alpha: 0.50
+  lp_window_probes: 4
+  lp_weight: 1.0
+  zpd_weight: 1.2
+  forgetting_weight: 0.6
+  temperature: 0.45
+  exploration_floor: 0.15
+  max_arm_weight_mult: 3.0
+  quality_min_mult: 0.35
+  quality_max_mult: 1.15
+  preserve_shard_macro_budget: false
+  enable_task_crosstalk: true
+  canonicalize_shard_macro_groups: true
+  crosstalk_temperature: 0.40
+  crosstalk_exploration_floor: 0.20
+  max_macro_weight_mult: 2.0
+  max_macro_abs_cap: 0.85
+  crosstalk_lp_weight: 1.4
+  crosstalk_zpd_weight: 1.0
+  crosstalk_forgetting_weight: 1.6
+  use_prior_weights: true
+  freeze_during_lr_decay: true

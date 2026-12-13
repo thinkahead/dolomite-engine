@@ -207,3 +207,184 @@ torchrun --standalone --nnodes=1 --nproc_per_node=8 \
   python -m lm_engine.training.unshard --config unshard_config.yml
   ```
   For `compact4k_conv_s1` checkpoints, load the exact training-matched LUT tokenizer via `from lm_engine.tokenizers import load_eval_tokenizer`.
+
+---
+
+## 5. 64-Cluster Semantic (`BAAI/bge-small-en-v1.5`) + Configurable Proxy (`nats/byte`) `ZPD+LP`
+
+While length-stratified Softened `ZPD+LP` (`num_tiers_per_shard: 3`, 12 arms) improves over static mixtures without extra models, **surface document length + raw student NLL** still faces two fundamental limits on noisy web corpora:
+
+1. **Aleatoric Entropy Inversion:** Short broken scrapes, server error logs, random hashes, and noisy forum threads exhibit high irreducible cross-entropy (`~0.72–0.79 nats/byte` even for a 32B-pretrained 400M model), causing raw-NLL curricula to mistake unlearnable web junk for "hard learnable concepts".
+2. **Coarse Intra-Shard Topic Mixing:** A single `Nemotron-CC HQ` shard blends clean encyclopedic science, finance, medicine, and software engineering together with casual chat/forum scrapes.
+
+To solve both cleanly—while keeping `lm_engine/` untouched—`experiments/auto-curriculum/` provides a standalone, modular **64-Cluster Semantic + Configurable Proxy (`nats/byte`) `ZPD+LP`** package (`clustered_proxy_zpd/`).
+
+### 5.1 Architecture & Mathematical Formulation
+
+```mermaid
+flowchart LR
+    A["Megatron Shards (.bin/.idx)\nweb_0, web_1, megamath, finemath, code"] -->|"BAAI/bge-small-en-v1.5\nSpherical K-Means + FastHashedClusterRouter"| B["64 Semantic Cluster Arms\ndoc_cluster_ids_<shard>.uint8\nExact Token-Mass Priors pi_{s,k}"]
+    P["Configurable Proxy Address\n• Local dolomite / HF ckpt\n• HTTP vLLM /v1/completions\n• Cached JSON floors (0% cost)"] -->|"Tokenizer-Agnostic\nnats/byte"| C["Excess Loss (nats/byte)\nDelta L_k = max(0, L_stu - L_proxy - m)"]
+    B -->|"Held-Out Probe\nStudent nats/byte"| C
+    C -->|"Competence p_k = exp(-beta Delta L_k)\n+ Windowed Excess LP + Forget Guard\n+ Within-Shard quality_mult"| D["ClusteredProxyZPDScheduler\nModality Budget Preserved"]
+    D -->|"OS Shared Memory\nweights_shm"| E["DynamicZPDLPMegatronDataset\n(MegatronDataset & Compact-4k)"]
+```
+
+- **Tokenizer-Agnostic `nats/byte` Normalization:** Both student probe loss and proxy loss are converted into **exact nats per UTF-8 byte** ($\text{total\_nll\_nats} / \text{total\_utf8\_bytes}$). Because $-\log P(\text{string } x) / \|\text{UTF8}(x)\|_1$ is invariant to vocabulary segmentation, **the proxy model does NOT need to share the student's tokenizer** (e.g., a `400M bpe_cl100k` proxy can guide a `350M compact4k_conv_s1` scratch student, or vice versa, or use an external Qwen/Llama vLLM server!).
+- **Noise-Cancelled Reducible Excess Loss & Competence:**
+  $$\Delta\mathcal{L}_k^{\text{byte}}(t) = \max\!\Big(0,\; \mathcal{L}_{\text{student}}^{\text{byte}}(k, t) - \mathcal{L}_{\text{proxy}}^{\text{byte}}(k, t) - m\Big), \qquad \hat{p}_k(t) = \exp\!\big(-\beta\,\Delta\mathcal{L}_k^{\text{byte}}(t)\big)$$
+  Noisy web junk where both student and proxy incur high loss yields $\Delta\mathcal{L}_k^{\text{byte}} \approx 0 \implies \hat{p}_k \to 1 \implies \phi_{\text{ZPD}}(\hat{p}_k) \to 0$, whereas clean structured STEM/encyclopedia clusters with large learnable gaps sit right inside the ZPD peak ($\hat{p}_k \in [0.20, 0.80]$) and register positive **windowed reducible-loss Learning Progress**.
+- **Critical Modality Invariant — Within-Shard `quality_mult` & Optional 2-Level Task Cross-Talk (`enable_task_crosstalk`):**
+  Following `Mindermann et al. / RHO-1`, high-irreducible-noise outlier clusters are attenuated by a robust median/MAD multiplier $q_{s,k} \in [0.35, 1.15]$. **Crucially, $q_{s,k}$ is normalized strictly within each source shard / modality independently** (never pooling Python Code `~0.58 nats/B` together with LaTeX Math `~0.34 nats/B`). You can choose between two macro-allocation regimes:
+  1. **`preserve_shard_macro_budget: true` (`enable_task_crosstalk: false`):** Locks each shard's macro token budget $S_s = \sum_{k \in s} \pi_{s,k}$ (`0.35 + 0.35 = 0.70` Web, `0.15` MegaMath, `0.15` FineMath) and reallocates strictly within each shard.
+  2. **`enable_task_crosstalk: true` (`ac_350M_bpe_cl100k_clustered64_crosstalk.yml` or `--enable-task-crosstalk`):** Merges multi-part shards into canonical macro tasks (`web-nemotron-cc-hq-p2`, `megamath-web-pro`, `finemath-3plus-rewritten`), applies `quality_mult` strictly **within** each task's clusters (Level 1), and shifts macro-task budgets $P(g)$ across Web, FineMath, and MegaMath using **noise-cancelled excess-`nats/byte` frontier `ZPD_front(g) + LP_front(g) + Forget_max(g)`** (Level 2, bounded by `crosstalk_exploration_floor: 0.20` and `max_macro_weight_mult: 2.0`).
+
+---
+
+### 5.2 Compute & VRAM Overhead Modes (`0.0%` to `~2%`)
+
+| `proxy_eval_mode` | Proxy Pass Cadence | Persistent Proxy GPU VRAM | Extra Proxy Compute Overhead | When to Use |
+| :--- | :---: | :---: | :---: | :--- |
+| **`cached_cluster_floors`** *(default)* | Offline once (`0` runtime calls) | **`0.0 GB`** | **`0.00%`** | Standard 350M–7B pretraining using pre-scored `cluster64_proxy_meta.json` floors |
+| **`online_paired_probe`** (`proxy_probe_stride: 4`) | Every `1,000` steps (`250 × 4`) | **`0.0 GB`** (`offload_proxy_to_cpu: true`) | **`~0.5%`** | Cancels within-cluster sample variance on exact probe microbatches at near-zero cost |
+| **`online_paired_probe`** (`proxy_probe_stride: 2`) | Every `500` steps (`250 × 2`) | **`0.0 GB`** (`offload_proxy_to_cpu: true`) | **`~1.1%`** | High-frequency paired excess-loss tracking (local ckpt or live HTTP vLLM server) |
+
+*(Student-side `no_grad` probing of 64 arms × `probe_steps: 1` every `250` steps evaluates `131,072` tokens/cluster across 8 DP ranks and adds `~2.1%` wall-clock, or `~1.05%` at `probe_interval: 500`.)*
+
+---
+
+### 5.3 Colleague Quickstart: Plugging in Any `proxy_model_address`
+
+All files live self-contained inside `experiments/auto-curriculum/`:
+```text
+experiments/auto-curriculum/
+├── README.md
+├── train_clustered_proxy_zpd.py                                  # Drop-in torchrun entrypoint (zero lm_engine edits)
+├── clustered_proxy_zpd/                                          # Core Python package
+│   ├── clustering.py                                             # BGE-small spherical K-means + FastHashedClusterRouter + uint8 memmaps
+│   ├── proxy_scorer.py                                           # Local ckpt / HF Hub / HTTP vLLM / Cached JSON scorers in nats/byte
+│   ├── scheduler.py                                              # Excess-loss ZPD+LP + within-shard quality_mult scheduler
+│   └── dataset_hook.py                                           # DynamicZPDLPMegatronDataset weights_shm & controller hook
+├── configs/
+│   ├── ac_350M_bpe_cl100k_clustered64_proxy_zpd.yml              # 350M cl100k BPE + 64-Cluster Proxy ZPD+LP (siloed macro budgets)
+│   ├── ac_350M_bpe_cl100k_clustered64_crosstalk.yml              # 350M cl100k BPE + 64-Cluster Proxy + 2-Level Task Cross-Talk
+│   ├── ac_350M_bpe_cl100k_cos_clustered64_crosstalk.yml          # 350M cl100k BPE on COS-streaming strata (FSDPDataset) + 64-Cluster + Cross-Talk
+│   └── ac_350M_compact4k_conv_s1_clustered64_proxy_zpd.yml       # 350M Compact-4k Conv + 64-Cluster Proxy ZPD+LP (32B WSD)
+├── scripts/
+│   ├── build_64cluster_index.py                                  # Offline 64-cluster + proxy floor calibration CLI
+│   └── submit_350M_clustered64_vela.sh                           # BlueVela SLURM launcher with env-var overrides
+└── tests/
+    └── test_clustered_proxy_zpd.py                               # CPU unit & end-to-end integration test suite
+```
+
+You can point `--proxy-model-address` (or `clustered_proxy_zpd_args.proxy_model_address` in YAML, or `PROXY_MODEL_ADDRESS=...` in `submit_350M_clustered64_vela.sh`) to **any** of four backend types:
+
+1. **Any Unsharded `dolomite-engine` Checkpoint Directory** (e.g., 32B-pretrained 400M BPE or Compact-4k anchors):
+   ```yaml
+   proxy_model_address: /proj/dmfexp/nima/checkpoints/learned_tokenizer_32B/lt_400M_bpe_cl100k/unsharded_step61070
+   # OR cross-tokenizer Compact-4k proxy:
+   proxy_model_address: /proj/dmfexp/nima/checkpoints/learned_tokenizer_32B/lt_400M_compact4k_conv_s1/unsharded_step58111
+   ```
+2. **Any Local HuggingFace Model Directory or HuggingFace Hub Repo ID:**
+   ```yaml
+   proxy_model_address: Qwen/Qwen2.5-0.5B          # or /path/to/local_hf_model
+   ```
+3. **Any Live HTTP / HTTPS Inference Server (vLLM / SGLang `/v1/completions` or custom `/score`):**
+   ```yaml
+   proxy_model_address: http://localhost:8000/v1/completions
+   http_model_name: Qwen/Qwen2.5-1.5B
+   proxy_eval_mode: online_paired_probe
+   ```
+4. **Any Precomputed Cluster-Floor JSON / NPZ (`0.0%` Runtime Overhead):**
+   ```yaml
+   proxy_model_address: file:///proj/dmfexp/$USER/indices/granite_cmix_64cluster_proxy/cluster64_proxy_meta.json
+   proxy_eval_mode: cached_cluster_floors
+   ```
+
+#### Step A: Build the 64-Cluster Semantic + Proxy Calibration Index Once Offline (Recommended)
+```bash
+python experiments/auto-curriculum/scripts/build_64cluster_index.py \
+    --config experiments/auto-curriculum/configs/ac_350M_bpe_cl100k_clustered64_proxy_zpd.yml \
+    --output-dir /proj/dmfexp/$USER/indices/granite_cmix_64cluster_proxy \
+    --proxy-model-address /proj/dmfexp/nima/checkpoints/learned_tokenizer_32B/lt_400M_compact4k_conv_s1/unsharded_step58111
+```
+*(Because `nats/byte` is tokenizer-invariant, a **single** 64-cluster index directory can be shared across both `bpe_cl100k` and `compact4k_conv_s1` training runs! If `cluster_index_dir` does not exist yet and `auto_build_index_if_missing: true`, Rank 0 builds it automatically at startup.)*
+
+#### Step B: Launch 350M Runs on BlueVela SLURM or Interactive `torchrun`
+```bash
+# BlueVela SLURM (8 GPUs each; supports optional PROXY_MODEL_ADDRESS=... env override)
+experiments/auto-curriculum/scripts/submit_350M_clustered64_vela.sh \
+    experiments/auto-curriculum/configs/ac_350M_bpe_cl100k_clustered64_proxy_zpd.yml 8 1 gpu-low
+
+# BlueVela SLURM: 64-Cluster Proxy + 2-Level Task Cross-Talk across Web, MegaMath, and FineMath
+experiments/auto-curriculum/scripts/submit_350M_clustered64_vela.sh \
+    experiments/auto-curriculum/configs/ac_350M_bpe_cl100k_clustered64_crosstalk.yml 8 1 gpu-low
+
+experiments/auto-curriculum/scripts/submit_350M_clustered64_vela.sh \
+    experiments/auto-curriculum/configs/ac_350M_compact4k_conv_s1_clustered64_proxy_zpd.yml 8 1 gpu-low
+
+# Direct interactive `torchrun` with CLI proxy override
+torchrun --standalone --nnodes=1 --nproc_per_node=8 \
+    experiments/auto-curriculum/train_clustered_proxy_zpd.py \
+    --config experiments/auto-curriculum/configs/ac_350M_bpe_cl100k_clustered64_proxy_zpd.yml \
+    --proxy-model-address http://localhost:8000/v1/completions \
+    --proxy-eval-mode online_paired_probe
+```
+
+#### Step C: COS-Streaming `strata` (`FSDPDataset` / `IBMDataset` + `LME_COS_STREAM=1`)
+Both the standalone `clustered_proxy_zpd` package **and** native `lm_engine.training.train` support on-the-fly IBM Cloud Object Storage (`COS`) Parquet streaming (`LME_COS_STREAM=1` + `meta/counts.csv`, `0` shard files on the PVC) via read-time CPU hashed routing (`SemanticClusterSamplingDataset` in `lm_engine/training/data/ibm.py`, `~5 us/doc`, fork-safe across `num_workers>0`):
+```bash
+# 1) Build the 64-cluster + proxy-floor index directly from a COS strata YAML config (sequential shard reads):
+LME_COS_STREAM=1 python experiments/auto-curriculum/scripts/build_64cluster_index.py \
+    --config experiments/auto-curriculum/configs/ac_350M_bpe_cl100k_cos_clustered64_crosstalk.yml \
+    --output-dir /mnt/pvc/indices/granite_cmix_64cluster_proxy
+
+# 2a) Launch via standalone full `nats/byte` controller (also auto-builds index on Rank 0 if missing):
+LME_COS_STREAM=1 torchrun --nnodes=$NNODES --nproc_per_node=8 \
+    experiments/auto-curriculum/train_clustered_proxy_zpd.py \
+    --config experiments/auto-curriculum/configs/ac_350M_bpe_cl100k_cos_clustered64_crosstalk.yml
+
+# 2b) OR launch via native `lm_engine.training.train` by setting `zpd_lp_args.enabled: true`
+#     and `zpd_lp_args.cluster_index_dir: /mnt/pvc/indices/granite_cmix_64cluster_proxy` (0 GPU proxy cost).
+```
+
+#### Step D: Run the CPU Test Suite
+```bash
+PYTHONPATH=$PWD pytest experiments/auto-curriculum/tests/test_clustered_proxy_zpd.py -v
+```
+
+---
+
+### 5.4 H100 Empirical Validation Summary (`25,600`-Doc Calibration + Matched Scratch Pretraining)
+
+Calibrating `BAAI/bge-small-en-v1.5` 64-cluster semantic partitioning with our 32B-pretrained `lt_400M_compact4k_conv_s1` proxy across `25,600` documents (`19,200` `Nemotron-CC HQ` + `6,400` `FineMath`/`MegaMath`/`StackV3`) revealed a **`2.0×` irreducible byte-entropy spread** inside `Nemotron-CC HQ` (`0.414 nats/B` on structured business/STEM prose vs. `0.786 nats/B` on noisy forum/server-error scrapes), while the distilled `32,768`-feature CPU router achieved **`84.0%` top-3 (`28.8×` random)** agreement on 48 web clusters and **`94.1%` top-3** on 16 math/code clusters.
+
+In strictly matched H100 scratch pretraining (`1,000` steps = `16.4M` tokens, identical seed/LR/batch):
+
+| Held-Out Evaluation Suite | Static `uniform` (`nats/B` / PPL) | Legacy 4-Bucket Raw-NLL `zpd_lp` | **`clustered64_proxy_zpd` (64-Cluster + 400M Proxy)** | Perplexity Reduction |
+| :--- | :---: | :---: | :---: | :--- |
+| **`SciQ` Science Encyclopedia** | `1.1490` (`55.0`) | `1.1645` (`58.0`) | **`1.1192` (`49.6`)** | **`-14.5%` vs `zpd_lp`** / **`-9.8%` vs `uniform`** |
+| **`FineWiki` Wikipedia** | `1.1075` (`50.7`) | `1.1175` (`52.6`) | **`1.0688` (`44.2`)** | **`-16.0%` vs `zpd_lp`** / **`-12.8%` vs `uniform`** |
+| **`FineMath-3+` Mathematics** | `0.9269` (`21.3`) | `0.9327` (`21.7`) | **`0.8763` (`18.0`)** | **`-17.1%` vs `zpd_lp`** / **`-15.5%` vs `uniform`** |
+| **`Nemotron-CC` Held-Out** | `1.0000` (`34.5`) | `1.0285` (`38.1`) | **`0.9854` (`32.7`)** | **`-14.2%` vs `zpd_lp`** / **`-5.2%` vs `uniform`** |
+
+- **Eliminating Entropy Inversion:** Raw-NLL 4-bucket `zpd_lp` degraded `SciQ`, `Wikipedia`, and `Nemotron` vs. `uniform` by up-weighting noisy short scrapes; 64-cluster proxy excess-loss `ZPD+LP` reversed this completely (`-14.2%` to `-17.1%` PPL) while suppressing noisy forum/error clusters by **`3.5×–4.2×`**.
+- **Modality Separation Fix Implemented Here:** In the pilot run, pooling Python (`ref ≈ 0.52–0.67 nats/B`) and Math (`ref ≈ 0.32–0.36 nats/B`) inside one shared MAD group compressed Python's share; `clustered_proxy_zpd` fixes this permanently via `compute_within_shard_quality_multipliers` + `preserve_shard_macro_budget: true`.
+
+---
+
+### 5.5 6-Policy Task Cross-Talk Benchmark on `granite-4-cmix-FULL` (H200 Matched Comparison)
+
+On the exact Dolomite `granite-4-cmix-FULL` blend (`0.35 web_0 + 0.35 web_1 + 0.15 megamath + 0.15 finemath`, `84.94M` GPT student, `600` steps = `9.83M` tokens/arm, WSD schedule, `lt_400M_bpe_cl100k` 32B proxy floors):
+
+| Policy | Realized Mix (`Web / Mega / Fine`) | `Web` BPB | `MegaMath` BPB | `FineMath` BPB | `Macro-3` Equal BPB | **Blended Dolomite BPB (PPL)** |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| `static_dolomite_mix` (`0.70/0.15/0.15`) | `0.70 / 0.15 / 0.15` | `1.9977` | `2.0897` | `2.1789` | `2.0888` | `2.0387` (`479.1`) |
+| `remote_bucketed_zpd_lp` (`1/M` raw-NLL) | `0.16 / 0.42 / 0.42` | `2.0987` | `1.8608` | `1.9900` | `1.9832` | `2.0467` (`510.2`, `+6.5%` PPL) |
+| `dolomite_flat12_zpd_lp` (1-level `token_prob_band`) | `0.57 / 0.21 / 0.22` | `2.0166` | `2.0409` | `2.1366` | `2.0647` | `2.0382` (`482.4`) |
+| **`dolomite_crosstalk12`** (`enable_task_crosstalk: true`, 0 proxy) | `0.49 / 0.22 / 0.28` | `2.0265` | `2.0244` | `2.1195` | `2.0568` | `2.0401` (`486.7`) |
+| `clustered_proxy_siloed` (Semantic + Proxy, locked `0.70/0.15/0.15`) | `0.70 / 0.15 / 0.15` | `1.9649` | `2.0240` | `2.1204` | `2.0364` | `1.9971` (`423.8`, **`-11.5%` PPL**) |
+| **`clustered_proxy_crosstalk`** (**Semantic + Proxy + Task Cross-Talk**) | **`0.69 / 0.10 / 0.21`** | **`1.9075`** | **`1.9267`** | **`1.9879`** | **`1.9407`** | **`1.9224` (`340.3`, `-29.0%` PPL)** |
+
+- **Emergent Developmental Ordering & Cross-Task Transfer:** With `enable_task_crosstalk: true` (`ac_350M_bpe_cl100k_clustered64_crosstalk.yml`), Level 1 suppresses noisy web scrapes via within-shard `quality_mult` while Level 2 boosts clean STEM `Web` early (`0.850` for steps `0–125`) and then ramps pedagogical `FineMath-3+` (`0.082 -> 0.300`) ahead of harder `MegaMath-Web-Pro`. Despite sampling fewer direct `MegaMath` tokens (`10.2%` vs. `14.9%` siloed), cross-task scaffolding reduces `MegaMath` perplexity by **`-22.5%` over siloed** (`199.7 -> 154.8`) and **`-34.7%` over static** (`237.1 -> 154.8`).
+- **Legacy `dolomite-engine` Checkpoint Compatibility:** `_load_dolomite_custom_checkpoint` in `clustered_proxy_zpd/proxy_scorer.py` automatically detects legacy half-chunked SwiGLU `c_fc` weights (`[u, g]`, as in `lt_400M_bpe_cl100k` and `lt_400M_compact4k_conv_s1`) and interleaves them to `vela-fsdp-pretrain`'s `[g, u]` `GLUActivation` layout for bit-exact `nats/byte` scoring.

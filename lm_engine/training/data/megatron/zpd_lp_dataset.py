@@ -75,6 +75,21 @@ def nll_to_competence(mean_nll: float, baseline_nll: float = 1.15, slope: float 
     return float(max(0.01, min(0.999, math.exp(-float(slope) * excess))))
 
 
+def infer_macro_task_group(arm_name: str) -> str:
+    """Infer canonical macro task/domain group from an arm or shard name.
+
+    Examples:
+      - `web-nemotron-cc-hq-p2_0:easy` / `web-nemotron-cc-hq-p2_1:hard` -> `web-nemotron-cc-hq-p2`
+      - `megamath-web-pro_0:medium` -> `megamath-web-pro`
+      - `finemath-3plus-rewritten_0:easy` -> `finemath-3plus-rewritten`
+      - `corpusA::t0` / `corpusA::t2` -> `corpusA`
+      - `web_0` / `web_1` -> `web`
+    """
+    base = str(arm_name).split("::")[0].split(":")[0].strip()
+    canonical = re.sub(r"(?:[_-](?:part|shard|split)?\d+)$", "", base, flags=re.IGNORECASE)
+    return canonical or base or "task"
+
+
 def cap_and_renormalize_weights(
     raw_weights: Sequence[float],
     caps: Sequence[float],
@@ -132,10 +147,14 @@ def cap_and_renormalize_weights(
 class ArmZPDState:
     name: str
     prior: float
+    macro_group: str = "task"
+    ref_loss: float | None = None
     probes_seen: int = 0
     loss_history: deque[float] = field(default_factory=deque)
     last_loss: float | None = None
+    last_excess_loss: float | None = None
     min_loss: float | None = None
+    competence_ema: float = 0.50
     lp_ema: float = 0.0
     last_raw_lp: float = 0.0
     last_norm_lp: float = 0.0
@@ -147,7 +166,9 @@ class ArmZPDState:
 
 
 class SoftenedZPDLPScheduler:
-    """Softened anti-collapse ZPD + Learning-Progress scheduler (`auto-curriculum` v2 Soft Flat-M)."""
+    """Softened anti-collapse ZPD + Learning-Progress scheduler (`auto-curriculum` v2 Soft Flat-M
+    + optional 2-Level Hierarchical Task Cross-Talk `cross_task_zpd_lp`).
+    """
 
     def __init__(
         self,
@@ -161,6 +182,20 @@ class SoftenedZPDLPScheduler:
         self.arm_names = list(arm_names)
         n = len(self.arm_names)
 
+        if cfg.macro_groups is not None:
+            if len(cfg.macro_groups) != n:
+                raise ValueError(f"cfg.macro_groups length ({len(cfg.macro_groups)}) must match arm_names ({n})")
+            macro_groups = [str(g) for g in cfg.macro_groups]
+        else:
+            macro_groups = [infer_macro_task_group(name) for name in self.arm_names]
+
+        if cfg.arm_ref_losses is not None:
+            if len(cfg.arm_ref_losses) != n:
+                raise ValueError(f"cfg.arm_ref_losses length ({len(cfg.arm_ref_losses)}) must match arm_names ({n})")
+            ref_losses: list[float | None] = [float(r) for r in cfg.arm_ref_losses]
+        else:
+            ref_losses = [None] * n
+
         p_sum = sum(max(0.0, float(p)) for p in base_priors)
         if p_sum <= 0.0:
             norm_priors = [1.0 / n] * n
@@ -172,11 +207,22 @@ class SoftenedZPDLPScheduler:
             ArmZPDState(
                 name=name,
                 prior=pr,
+                macro_group=m_grp,
+                ref_loss=r_loss,
                 loss_history=deque(maxlen=cfg.lp_window_probes + 1),
                 weight=pr,
             )
-            for name, pr in zip(self.arm_names, eff_priors)
+            for name, pr, m_grp, r_loss in zip(self.arm_names, eff_priors, macro_groups, ref_losses)
         ]
+
+        self._group_to_indices: dict[str, list[int]] = {}
+        for idx, st in enumerate(self.states):
+            self._group_to_indices.setdefault(st.macro_group, []).append(idx)
+
+        self.last_macro_weights: dict[str, float] = self.get_macro_group_weights()
+        self.last_macro_lp: dict[str, float] = {g: 0.0 for g in self._group_to_indices}
+        self.last_macro_zpd: dict[str, float] = {g: 0.0 for g in self._group_to_indices}
+        self.last_macro_utilities: dict[str, float] = {g: 0.0 for g in self._group_to_indices}
 
     @property
     def is_initialized(self) -> bool:
@@ -185,19 +231,44 @@ class SoftenedZPDLPScheduler:
     def get_weights(self) -> list[float]:
         return [st.weight for st in self.states]
 
+    def get_macro_group_weights(self) -> dict[str, float]:
+        return {
+            g: sum(self.states[i].weight for i in idxs)
+            for g, idxs in self._group_to_indices.items()
+        }
+
     def get_caps(self) -> list[float]:
         n = len(self.states)
         if n <= 1:
             return [1.0] * n
         abs_cap = max(1.0 / n + 1.0e-6, float(self.cfg.max_arm_abs_cap))
         mult = float(self.cfg.max_arm_weight_mult)
-        return [min(abs_cap, max(st.prior, mult * st.prior)) for st in self.states]
+        if not self.cfg.enable_task_crosstalk or len(self._group_to_indices) <= 1:
+            return [min(abs_cap, max(st.prior, mult * st.prior)) for st in self.states]
+
+        num_groups = len(self._group_to_indices)
+        macro_abs_cap = max(1.0 / num_groups + 1.0e-6, float(self.cfg.max_macro_abs_cap))
+        macro_mult = float(self.cfg.max_macro_weight_mult)
+        caps = [0.0] * n
+        for idxs in self._group_to_indices.values():
+            grp_prior = sum(self.states[i].prior for i in idxs)
+            macro_cap_g = min(macro_abs_cap, max(grp_prior, macro_mult * grp_prior))
+            if len(idxs) == 1:
+                caps[idxs[0]] = min(1.0, macro_cap_g)
+            else:
+                grp_abs_cap = max(1.0 / len(idxs) + 1.0e-6, abs_cap)
+                for i in idxs:
+                    within_prior = self.states[i].prior / max(1.0e-12, grp_prior)
+                    within_cap = min(grp_abs_cap, max(within_prior, mult * within_prior))
+                    caps[i] = min(1.0, macro_cap_g * within_cap)
+        return caps
 
     def update(
         self,
         step: int,
         arm_losses: Sequence[float],
         arm_zpd_scores: Sequence[float] | None = None,
+        arm_competences: Sequence[float] | None = None,
         freeze_weights: bool = False,
     ) -> list[float]:
         n = len(self.states)
@@ -205,15 +276,29 @@ class SoftenedZPDLPScheduler:
             raise ValueError(f"Expected {n} arm_losses, got {len(arm_losses)}")
 
         alpha = float(self.cfg.lp_ema_alpha)
+        comp_alpha = float(self.cfg.competence_ema_alpha)
+        use_excess = self.cfg.zpd_mode == "excess_nll"
+
         for idx, st in enumerate(self.states):
             curr_loss = float(arm_losses[idx])
             if not math.isfinite(curr_loss):
                 curr_loss = st.last_loss if st.last_loss is not None else 10.0
 
             st.probes_seen += 1
+
+            if use_excess:
+                ref_floor = st.ref_loss if st.ref_loss is not None else float(self.cfg.nll_baseline)
+                tracked_val = max(0.0, curr_loss - ref_floor - float(self.cfg.excess_margin))
+                st.last_excess_loss = tracked_val
+                denom_floor = 0.05
+            else:
+                tracked_val = curr_loss
+                st.last_excess_loss = None
+                denom_floor = 1.0e-4
+
             if len(st.loss_history) > 0:
-                ref_loss = st.loss_history[0]
-                raw_lp = min(1.0, max(0.0, (ref_loss - curr_loss) / max(ref_loss, 1.0e-4)))
+                ref_hist = st.loss_history[0]
+                raw_lp = min(1.0, max(0.0, (ref_hist - tracked_val) / max(ref_hist, denom_floor)))
             else:
                 raw_lp = 0.0
 
@@ -225,20 +310,42 @@ class SoftenedZPDLPScheduler:
             else:
                 st.lp_ema = alpha * raw_lp + (1.0 - alpha) * st.lp_ema
 
-            st.loss_history.append(curr_loss)
+            st.loss_history.append(tracked_val)
             st.last_loss = curr_loss
 
             if st.min_loss is None:
-                st.min_loss = curr_loss
+                st.min_loss = tracked_val
                 forgetting = 0.0
             else:
-                forgetting = min(1.0, max(0.0, curr_loss - st.min_loss))
-                if curr_loss < st.min_loss:
-                    st.min_loss = curr_loss
+                forgetting = min(1.0, max(0.0, tracked_val - st.min_loss))
+                if tracked_val < st.min_loss:
+                    st.min_loss = tracked_val
             st.last_forgetting = forgetting
+
+            if use_excess:
+                inst_comp = float(max(0.01, min(0.999, math.exp(-float(self.cfg.excess_beta) * tracked_val))))
+            elif arm_competences is not None and idx < len(arm_competences) and arm_competences[idx] is not None:
+                inst_comp = float(max(0.0, min(1.0, float(arm_competences[idx]))))
+            else:
+                inst_comp = nll_to_competence(
+                    curr_loss,
+                    baseline_nll=self.cfg.nll_baseline,
+                    slope=self.cfg.nll_slope,
+                )
+
+            if st.probes_seen == 1:
+                st.competence_ema = inst_comp
+            else:
+                st.competence_ema = comp_alpha * inst_comp + (1.0 - comp_alpha) * st.competence_ema
 
             if arm_zpd_scores is not None and self.cfg.zpd_mode == "token_prob_band":
                 raw_zpd = max(0.0, min(1.0, float(arm_zpd_scores[idx])))
+            elif use_excess:
+                raw_zpd = accuracy_band_zpd_score(
+                    st.competence_ema,
+                    band_low=self.cfg.acc_band_low,
+                    band_high=self.cfg.acc_band_high,
+                )
             else:
                 comp = nll_to_competence(
                     curr_loss,
@@ -252,54 +359,197 @@ class SoftenedZPDLPScheduler:
                 )
             st.last_raw_zpd = raw_zpd
 
-        if self.cfg.normalize_signals and n > 1:
-            max_lp = max(max(st.lp_ema for st in self.states), float(self.cfg.lp_noise_floor))
-            max_zpd = max(max(st.last_raw_zpd for st in self.states), 0.10)
-            for st in self.states:
-                st.last_norm_lp = min(1.0, st.lp_ema / max_lp) if st.probes_seen >= 2 else 0.0
-                st.last_norm_zpd = min(1.0, st.last_raw_zpd / max_zpd)
-        else:
-            for st in self.states:
-                st.last_norm_lp = st.lp_ema
-                st.last_norm_zpd = st.last_raw_zpd
+        if not self.cfg.enable_task_crosstalk or len(self._group_to_indices) <= 1:
+            if self.cfg.normalize_signals and n > 1:
+                max_lp = max(max(st.lp_ema for st in self.states), float(self.cfg.lp_noise_floor))
+                max_zpd = max(max(st.last_raw_zpd for st in self.states), 0.10)
+                for st in self.states:
+                    st.last_norm_lp = min(1.0, st.lp_ema / max_lp) if st.probes_seen >= 2 else 0.0
+                    st.last_norm_zpd = min(1.0, st.last_raw_zpd / max_zpd)
+            else:
+                for st in self.states:
+                    st.last_norm_lp = st.lp_ema
+                    st.last_norm_zpd = st.last_raw_zpd
 
-        for st in self.states:
-            st.last_utility = (
-                float(self.cfg.lp_weight) * st.last_norm_lp
-                + float(self.cfg.zpd_weight) * st.last_norm_zpd
-                + float(self.cfg.forgetting_weight) * st.last_forgetting
-            )
+            for st in self.states:
+                st.last_utility = (
+                    float(self.cfg.lp_weight) * st.last_norm_lp
+                    + float(self.cfg.zpd_weight) * st.last_norm_zpd
+                    + float(self.cfg.forgetting_weight) * st.last_forgetting
+                )
 
-        if freeze_weights or n <= 1:
+            if not freeze_weights and n > 1:
+                temp = max(1.0e-3, float(self.cfg.temperature))
+                scaled_u = [st.last_utility / temp for st in self.states]
+                u_max = max(scaled_u)
+                weighted_exps = [st.prior * math.exp(min(20.0, u - u_max)) for st, u in zip(self.states, scaled_u)]
+                exp_sum = sum(weighted_exps) or 1.0
+                softmax_probs = [e / exp_sum for e in weighted_exps]
+
+                eps = min(0.50, max(0.0, float(self.cfg.exploration_floor)))
+                floored_probs = [(1.0 - eps) * p + eps * st.prior for p, st in zip(softmax_probs, self.states)]
+                capped_probs = cap_and_renormalize_weights(floored_probs, self.get_caps())
+
+                for st, w in zip(self.states, capped_probs):
+                    st.weight = w
+
+            self.last_macro_weights = self.get_macro_group_weights()
             return self.get_weights()
 
+        # 2-Level Hierarchical Task Cross-Talk (`enable_task_crosstalk=True`):
+        #   Level 1: Intra-task allocation P(arm | task) within each canonical macro task group
+        #   Level 2: Macro-task allocation P(task) from active frontier ZPD + LP + anti-forgetting
         temp = max(1.0e-3, float(self.cfg.temperature))
-        scaled_u = [st.last_utility / temp for st in self.states]
-        u_max = max(scaled_u)
-        weighted_exps = [st.prior * math.exp(min(20.0, u - u_max)) for st, u in zip(self.states, scaled_u)]
-        exp_sum = sum(weighted_exps) or 1.0
-        softmax_probs = [e / exp_sum for e in weighted_exps]
-
         eps = min(0.50, max(0.0, float(self.cfg.exploration_floor)))
-        floored_probs = [(1.0 - eps) * p + eps * st.prior for p, st in zip(softmax_probs, self.states)]
-        capped_probs = cap_and_renormalize_weights(floored_probs, self.get_caps())
+        mult = float(self.cfg.max_arm_weight_mult)
+        abs_cap = float(self.cfg.max_arm_abs_cap)
 
-        for st, w in zip(self.states, capped_probs):
-            st.weight = w
+        group_names = list(self._group_to_indices.keys())
+        num_groups = len(group_names)
+        intra_weights_by_group: dict[str, list[float]] = {}
+        group_priors: list[float] = []
+        raw_macro_lp: list[float] = []
+        raw_macro_zpd: list[float] = []
+        macro_forgetting: list[float] = []
 
+        for g_name in group_names:
+            grp_idxs = self._group_to_indices[g_name]
+            grp_prior = sum(self.states[i].prior for i in grp_idxs)
+            group_priors.append(grp_prior)
+
+            if self.cfg.normalize_signals and len(grp_idxs) > 1:
+                max_lp_g = max(max(self.states[i].lp_ema for i in grp_idxs), float(self.cfg.lp_noise_floor))
+                max_zpd_g = max(max(self.states[i].last_raw_zpd for i in grp_idxs), 0.10)
+                for i in grp_idxs:
+                    st = self.states[i]
+                    st.last_norm_lp = min(1.0, st.lp_ema / max_lp_g) if st.probes_seen >= 2 else 0.0
+                    st.last_norm_zpd = min(1.0, st.last_raw_zpd / max_zpd_g)
+            else:
+                for i in grp_idxs:
+                    st = self.states[i]
+                    st.last_norm_lp = st.lp_ema if st.probes_seen >= 2 else 0.0
+                    st.last_norm_zpd = st.last_raw_zpd
+
+            for i in grp_idxs:
+                st = self.states[i]
+                st.last_utility = (
+                    float(self.cfg.lp_weight) * st.last_norm_lp
+                    + float(self.cfg.zpd_weight) * st.last_norm_zpd
+                    + float(self.cfg.forgetting_weight) * st.last_forgetting
+                )
+
+            if len(grp_idxs) == 1 or grp_prior <= 0.0:
+                intra_w = [1.0 / len(grp_idxs)] * len(grp_idxs)
+            else:
+                m_g = len(grp_idxs)
+                within_priors = [self.states[i].prior / grp_prior for i in grp_idxs]
+                scaled_u = [self.states[i].last_utility / temp for i in grp_idxs]
+                u_max = max(scaled_u)
+                exps_g = [wp * math.exp(min(20.0, u - u_max)) for wp, u in zip(within_priors, scaled_u)]
+                exp_sum_g = sum(exps_g) or 1.0
+                soft_g = [e / exp_sum_g for e in exps_g]
+                floored_g = [(1.0 - eps) * sp + eps * wp for sp, wp in zip(soft_g, within_priors)]
+                grp_abs_cap = max(1.0 / m_g + 1.0e-6, abs_cap)
+                grp_caps = [min(grp_abs_cap, max(wp, mult * wp)) for wp in within_priors]
+                intra_w = cap_and_renormalize_weights(floored_g, grp_caps)
+
+            intra_weights_by_group[g_name] = intra_w
+
+            zpd_front = sum(w_in * self.states[i].last_raw_zpd for i, w_in in zip(grp_idxs, intra_w))
+            has_lp = any(self.states[i].probes_seen >= 2 for i in grp_idxs)
+            if has_lp:
+                lp_mean_g = sum(w_in * self.states[i].lp_ema for i, w_in in zip(grp_idxs, intra_w))
+                lp_max_g = max(self.states[i].lp_ema for i in grp_idxs)
+                lp_front = 0.5 * lp_mean_g + 0.5 * lp_max_g
+            else:
+                lp_front = 0.0
+            forget_g = max(self.states[i].last_forgetting for i in grp_idxs)
+
+            # Pre-ZPD damping for tasks whose easiest sub-arm is not yet learnable
+            if (
+                all(self.states[i].probes_seen >= 2 for i in grp_idxs)
+                and max(self.states[i].competence_ema for i in grp_idxs) < float(self.cfg.pre_zpd_competence_threshold)
+                and lp_front < 2.0 * float(self.cfg.lp_noise_floor)
+                and forget_g < 0.02
+            ):
+                zpd_front *= float(self.cfg.pre_zpd_damping)
+
+            raw_macro_lp.append(lp_front)
+            raw_macro_zpd.append(zpd_front)
+            macro_forgetting.append(forget_g)
+
+        if self.cfg.normalize_signals and num_groups > 1:
+            max_mlp = max(max(raw_macro_lp), float(self.cfg.lp_noise_floor))
+            max_mzpd = max(max(raw_macro_zpd), 0.10)
+            norm_macro_lp = [min(1.0, v / max_mlp) for v in raw_macro_lp]
+            norm_macro_zpd = [min(1.0, v / max_mzpd) for v in raw_macro_zpd]
+        else:
+            norm_macro_lp = list(raw_macro_lp)
+            norm_macro_zpd = list(raw_macro_zpd)
+
+        macro_utilities = [
+            float(self.cfg.crosstalk_lp_weight) * mlp
+            + float(self.cfg.crosstalk_zpd_weight) * mzpd
+            + float(self.cfg.crosstalk_forgetting_weight) * mfg
+            for mlp, mzpd, mfg in zip(norm_macro_lp, norm_macro_zpd, macro_forgetting)
+        ]
+
+        for g_name, mlp, mzpd, mu in zip(group_names, norm_macro_lp, norm_macro_zpd, macro_utilities):
+            self.last_macro_lp[g_name] = mlp
+            self.last_macro_zpd[g_name] = mzpd
+            self.last_macro_utilities[g_name] = mu
+
+        if freeze_weights or n <= 1:
+            self.last_macro_weights = self.get_macro_group_weights()
+            return self.get_weights()
+
+        ct_temp = max(1.0e-3, float(self.cfg.crosstalk_temperature))
+        ct_eps = min(0.50, max(0.0, float(self.cfg.crosstalk_exploration_floor)))
+        prior_sum = sum(group_priors) or 1.0
+        norm_group_priors = [gp / prior_sum for gp in group_priors]
+
+        scaled_mu = [mu / ct_temp for mu in macro_utilities]
+        mu_max = max(scaled_mu)
+        macro_exps = [gp * math.exp(min(20.0, smu - mu_max)) for gp, smu in zip(norm_group_priors, scaled_mu)]
+        macro_exp_sum = sum(macro_exps) or 1.0
+        macro_soft = [e / macro_exp_sum for e in macro_exps]
+        macro_floored = [(1.0 - ct_eps) * ms + ct_eps * gp for ms, gp in zip(macro_soft, norm_group_priors)]
+
+        macro_abs_cap = max(1.0 / num_groups + 1.0e-6, float(self.cfg.max_macro_abs_cap))
+        macro_mult = float(self.cfg.max_macro_weight_mult)
+        macro_caps = [min(macro_abs_cap, max(gp, macro_mult * gp)) for gp in norm_group_priors]
+        macro_probs = cap_and_renormalize_weights(macro_floored, macro_caps)
+
+        for g_name, p_task in zip(group_names, macro_probs):
+            grp_idxs = self._group_to_indices[g_name]
+            intra_w = intra_weights_by_group[g_name]
+            for i, w_in in zip(grp_idxs, intra_w):
+                self.states[i].weight = p_task * w_in
+
+        w_tot = sum(st.weight for st in self.states)
+        if w_tot > 0.0:
+            for st in self.states:
+                st.weight /= w_tot
+
+        self.last_macro_weights = self.get_macro_group_weights()
         return self.get_weights()
 
     def state_dict(self) -> dict[str, Any]:
         return {
             "arm_names": list(self.arm_names),
+            "enable_task_crosstalk": bool(self.cfg.enable_task_crosstalk),
             "states": [
                 {
                     "name": st.name,
                     "prior": st.prior,
+                    "macro_group": st.macro_group,
+                    "ref_loss": st.ref_loss,
                     "probes_seen": st.probes_seen,
                     "loss_history": list(st.loss_history),
                     "last_loss": st.last_loss,
+                    "last_excess_loss": st.last_excess_loss,
                     "min_loss": st.min_loss,
+                    "competence_ema": st.competence_ema,
                     "lp_ema": st.lp_ema,
                     "last_raw_lp": st.last_raw_lp,
                     "last_norm_lp": st.last_norm_lp,
@@ -331,7 +581,11 @@ class SoftenedZPDLPScheduler:
                 maxlen=self.cfg.lp_window_probes + 1,
             )
             st.last_loss = None if saved.get("last_loss") is None else float(saved["last_loss"])
+            st.last_excess_loss = (
+                None if saved.get("last_excess_loss") is None else float(saved["last_excess_loss"])
+            )
             st.min_loss = None if saved.get("min_loss") is None else float(saved["min_loss"])
+            st.competence_ema = float(saved.get("competence_ema", st.competence_ema))
             st.lp_ema = float(saved.get("lp_ema", st.lp_ema))
             st.last_raw_lp = float(saved.get("last_raw_lp", st.last_raw_lp))
             st.last_norm_lp = float(saved.get("last_norm_lp", st.last_norm_lp))
@@ -340,6 +594,7 @@ class SoftenedZPDLPScheduler:
             st.last_forgetting = float(saved.get("last_forgetting", st.last_forgetting))
             st.last_utility = float(saved.get("last_utility", st.last_utility))
             st.weight = float(saved.get("weight", st.weight))
+        self.last_macro_weights = self.get_macro_group_weights()
 
 
 class DynamicZPDLPMegatronDataset(torch.utils.data.Dataset):
@@ -478,7 +733,7 @@ class ZPDLPController:
         lm_loss_multiplier = 1.0 / float(self.micro_batch_size * self.sequence_length)
 
         device = Accelerator.get_current_device()
-        stats_tensor = torch.zeros((self.num_arms, 3), device=device, dtype=torch.float64)
+        stats_tensor = torch.zeros((self.num_arms, 4), device=device, dtype=torch.float64)
 
         if use_token_band:
             wrapper._zpd_probe_band = (cfg.acc_band_low, cfg.acc_band_high)
@@ -492,6 +747,7 @@ class ZPDLPController:
                     else:
                         batch = None
 
+                    wrapper._last_zpd_mean_prob = None
                     out_dict = model(batch, lm_loss_multiplier=lm_loss_multiplier)
                     lm_loss_val = dtensor_to_tensor(out_dict["lm_loss"].detach()).to(torch.float64)
                     if "zpd_score" in out_dict and out_dict["zpd_score"] is not None:
@@ -508,11 +764,27 @@ class ZPDLPController:
                             dtype=torch.float64,
                         )
 
+                    mean_prob_attr = getattr(wrapper, "_last_zpd_mean_prob", None)
+                    if mean_prob_attr is not None:
+                        comp_val = dtensor_to_tensor(mean_prob_attr.detach()).to(torch.float64)
+                    else:
+                        comp_val = torch.tensor(
+                            nll_to_competence(
+                                float(lm_loss_val.item()),
+                                baseline_nll=cfg.nll_baseline,
+                                slope=cfg.nll_slope,
+                            ),
+                            device=device,
+                            dtype=torch.float64,
+                        )
+
                     stats_tensor[arm_idx, 0] += lm_loss_val
                     stats_tensor[arm_idx, 1] += zpd_val
                     stats_tensor[arm_idx, 2] += 1.0
+                    stats_tensor[arm_idx, 3] += comp_val
         finally:
             wrapper._zpd_probe_band = None
+            wrapper._last_zpd_mean_prob = None
             if was_training:
                 model.train()
 
@@ -528,12 +800,14 @@ class ZPDLPController:
 
         arm_losses = [float(stats_cpu[i, 0] / max(1.0, stats_cpu[i, 2])) for i in range(self.num_arms)]
         arm_zpd = [float(stats_cpu[i, 1] / max(1.0, stats_cpu[i, 2])) for i in range(self.num_arms)]
+        arm_comp = [float(stats_cpu[i, 3] / max(1.0, stats_cpu[i, 2])) for i in range(self.num_arms)]
 
         freeze_now = bool(in_lr_decay_phase and cfg.freeze_during_lr_decay)
         self.scheduler.update(
             step=global_step,
             arm_losses=arm_losses,
             arm_zpd_scores=arm_zpd,
+            arm_competences=arm_comp,
             freeze_weights=freeze_now,
         )
         self._sync_shm_weights()
@@ -551,6 +825,7 @@ class ZPDLPController:
         for idx, st in enumerate(self.scheduler.states):
             metrics[f"weight/{st.name}"] = st.weight
             metrics[f"loss/{st.name}"] = arm_losses[idx]
+            metrics[f"competence/{st.name}"] = st.competence_ema
             metrics[f"utility/{st.name}"] = st.last_utility
             metrics[f"lp/{st.name}"] = st.last_norm_lp
             metrics[f"zpd/{st.name}"] = st.last_norm_zpd
@@ -558,14 +833,28 @@ class ZPDLPController:
             if total_sampled > 0:
                 metrics[f"sampled_frac/{st.name}"] = float(sampled_cpu[idx]) / total_sampled
 
+        macro_weights = self.scheduler.get_macro_group_weights()
+        for g_name, g_w in macro_weights.items():
+            metrics[f"macro_group_weight/{g_name}"] = g_w
+            if cfg.enable_task_crosstalk:
+                metrics[f"macro_group_lp/{g_name}"] = self.scheduler.last_macro_lp.get(g_name, 0.0)
+                metrics[f"macro_group_zpd/{g_name}"] = self.scheduler.last_macro_zpd.get(g_name, 0.0)
+                metrics[f"macro_group_utility/{g_name}"] = self.scheduler.last_macro_utilities.get(g_name, 0.0)
+
+        grp_prefix = ""
+        if len(macro_weights) >= 2:
+            grp_str = ", ".join(f"{g}={w:.3f}" for g, w in macro_weights.items())
+            grp_prefix = f"groups=[{grp_str}] | "
+
         weight_summary = ", ".join(
             f"{st.name}={st.weight:.3f} (L={arm_losses[i]:.3f}, u={st.last_utility:.2f})"
             for i, st in enumerate(self.scheduler.states)
         )
+        mode_tag = "ZPD+LP-CrossTalk" if cfg.enable_task_crosstalk else "ZPD+LP"
         log_rank_0(
             logging.INFO,
-            f"[ZPD+LP step={global_step} | {probe_sec:.2f}s{' | FROZEN' if freeze_now else ''}] "
-            f"macro_loss={macro_loss:.4f} | {weight_summary}",
+            f"[{mode_tag} step={global_step} | {probe_sec:.2f}s{' | FROZEN' if freeze_now else ''}] "
+            f"macro_loss={macro_loss:.4f} | {grp_prefix}{weight_summary}",
         )
 
         if experiments_tracker is not None:

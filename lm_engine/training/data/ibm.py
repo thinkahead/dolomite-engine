@@ -7,7 +7,7 @@ import random
 import time
 from copy import deepcopy
 from dataclasses import dataclass
-from typing import Any, Callable, List, Optional, Set, Union
+from typing import Any, Callable, List, Optional, Sequence, Set, Union
 
 import pyarrow as pa
 import pyarrow.parquet as pq
@@ -1969,15 +1969,552 @@ def _build_zpd_lp_tiered_probe_batches(cfg, tokenizer, corpora, cutoffs, num_tie
     return [arm_batches_by_name[n] for n in arm_names]
 
 
+_ROUTER_TOKEN_RE = None
+_ROUTER_STOPWORDS = frozenset(
+    {
+        "the", "and", "for", "that", "this", "with", "from", "are", "was", "were", "have", "has",
+        "had", "not", "but", "what", "all", "when", "can", "there", "use", "an", "each", "which",
+        "she", "how", "their", "will", "other", "about", "out", "many", "then", "them", "these",
+        "some", "her", "would", "make", "like", "him", "into", "time", "look", "two", "more",
+        "write", "see", "number", "way", "could", "people", "than", "first", "been", "call", "who",
+        "its", "now", "find", "long", "down", "day", "did", "get", "come", "made", "may", "part",
+        "over", "new", "also", "after", "work", "know", "your", "just", "most", "very", "our", "you",
+        "they", "his", "one", "only", "such", "where", "well", "should", "even", "much", "any",
+        "through", "back", "years", "before", "must", "being", "same", "another", "between", "both",
+        "under", "while", "those", "does", "still", "own", "here", "last", "might", "great", "since",
+    }
+)
+
+
+def _extract_hashed_router_features(text: str, n_features: int = 32768, max_tokens: int = 160):
+    """Bit-exact match of `FastHashedClusterRouter` unigram+bigram CRC32 feature extractor (~8 us/doc on CPU)."""
+    import re
+    import zlib
+    import numpy as np
+
+    global _ROUTER_TOKEN_RE
+    if _ROUTER_TOKEN_RE is None:
+        _ROUTER_TOKEN_RE = re.compile(r"[a-zA-Z_][a-zA-Z0-9_]{1,24}|\d{1,4}")
+
+    toks = [t.lower() for t in _ROUTER_TOKEN_RE.findall(text[:1400])[:max_tokens]]
+    if not toks:
+        return np.zeros((1,), dtype=np.int32), np.ones((1,), dtype=np.float32)
+
+    mask = n_features - 1
+    counts = {}
+    prev_h = None
+    for tok in toks:
+        if tok in _ROUTER_STOPWORDS:
+            continue
+        h = zlib.crc32(tok.encode("utf-8")) & 0xFFFFFFFF
+        b1 = h & mask
+        counts[b1] = counts.get(b1, 0) + 1
+        if prev_h is not None:
+            b2 = ((prev_h * 16777619) ^ h) & mask
+            counts[b2] = counts.get(b2, 0) + 1
+        prev_h = h
+
+    if not counts:
+        h0 = zlib.crc32(toks[0].encode("utf-8")) & mask
+        return np.asarray([h0], dtype=np.int32), np.ones((1,), dtype=np.float32)
+
+    idxs = np.fromiter(counts.keys(), dtype=np.int32, count=len(counts))
+    raw_c = np.fromiter(counts.values(), dtype=np.float32, count=len(counts))
+    vals = 1.0 + np.log(raw_c)
+    norm = float(np.linalg.norm(vals))
+    if norm > 1e-8:
+        vals /= norm
+    return idxs, vals
+
+
+def _build_fast_token_byte_table(tokenizer) -> Optional[List[bytes]]:
+    """Build fork-safe pure-Python `token_id -> raw UTF-8 bytes` lookup table (~3 us/doc decode, 0 Rust locks)."""
+    if tokenizer is None:
+        return None
+    if hasattr(tokenizer, "_cid_to_bytes") and hasattr(tokenizer, "_vocab_size"):
+        v_sz = int(tokenizer._vocab_size)
+        cid_map = tokenizer._cid_to_bytes
+        return [cid_map.get(i, b"") for i in range(v_sz)]
+    try:
+        from ...tokenizers.compact4k import _extract_token_raw_bytes
+
+        raw_table, _ = _extract_token_raw_bytes(tokenizer)
+        return raw_table
+    except Exception:
+        return None
+
+
+def _decode_doc_prefix_fast(
+    doc: Sequence[int],
+    token_byte_table: Optional[List[bytes]],
+    tokenizer=None,
+    delimiter: Optional[int] = None,
+    max_tokens: int = 192,
+) -> str:
+    body = doc[:-1] if (delimiter is not None and len(doc) > 0 and doc[-1] == delimiter) else doc
+    prefix_ids = body[:max_tokens]
+    if token_byte_table is not None:
+        t_len = len(token_byte_table)
+        return b"".join(token_byte_table[int(i)] for i in prefix_ids if 0 <= int(i) < t_len).decode(
+            "utf-8", errors="ignore"
+        )
+    if tokenizer is not None:
+        return tokenizer.decode(list(prefix_ids), skip_special_tokens=True)
+    return " ".join(str(int(i)) for i in prefix_ids)
+
+
+def _route_doc_with_head(text: str, w, b, n_features: int) -> int:
+    import numpy as np
+
+    if b.shape[0] <= 1:
+        return 0
+    f_i, f_v = _extract_hashed_router_features(text, n_features=n_features)
+    logits = (f_v @ w[f_i]) + b
+    return int(np.argmax(logits))
+
+
+def _dedup_corpus_names(corpora: Sequence[str]) -> List[str]:
+    raw = [os.path.basename(str(c).rstrip("/")) or f"corpus{i}" for i, c in enumerate(corpora)]
+    seen = {}
+    out = []
+    for name in raw:
+        cnt = seen.get(name, 0)
+        seen[name] = cnt + 1
+        out.append(name if cnt == 0 else f"{name}_{cnt}")
+    return out
+
+
+def _load_cos_cluster_index(index_dir: str, corpora: Sequence[str], corpus_priors: Sequence[float]):
+    """Load `cluster64_router_and_centroids.npz` + optional `cluster64_proxy_meta.json` for COS `strata`."""
+    import json
+    import numpy as np
+    from .megatron.zpd_lp_dataset import infer_macro_task_group
+
+    npz_path = os.path.join(index_dir, "cluster64_router_and_centroids.npz")
+    if not os.path.exists(npz_path):
+        raise FileNotFoundError(
+            f"Missing semantic cluster router archive '{npz_path}'. "
+            "Build it first via `experiments/auto-curriculum/scripts/build_64cluster_index.py`."
+        )
+
+    arrs = np.load(npz_path, allow_pickle=False)
+    if "w_nemo" in arrs and "group_names" not in arrs:
+        heads_map = {
+            "nemotron_c64": (np.ascontiguousarray(arrs["w_nemo"], dtype=np.float32), np.ascontiguousarray(arrs["b_nemo"], dtype=np.float32)),
+            "mathcode_c64": (np.ascontiguousarray(arrs["w_mc"], dtype=np.float32), np.ascontiguousarray(arrs["b_mc"], dtype=np.float32)),
+        }
+        n_features = int(arrs["w_nemo"].shape[0])
+    else:
+        n_features = int(arrs["n_features"][0])
+        g_names = [str(x) for x in arrs["group_names"].tolist()]
+        heads_map = {
+            g: (np.ascontiguousarray(arrs[f"w_{i}"], dtype=np.float32), np.ascontiguousarray(arrs[f"b_{i}"], dtype=np.float32))
+            for i, g in enumerate(g_names)
+        }
+
+    meta_path = os.path.join(index_dir, "cluster64_proxy_meta.json")
+    meta_by_shard = {}
+    if os.path.exists(meta_path):
+        with open(meta_path, "r", encoding="utf-8") as f:
+            raw_meta = json.load(f)
+        for row in raw_meta.get("clusters", []):
+            meta_by_shard.setdefault(str(row["shard_name"]), []).append(row)
+        for s_k in meta_by_shard:
+            meta_by_shard[s_k].sort(key=lambda r: int(r["local_cluster_id"]))
+
+    deduped = _dedup_corpus_names(corpora)
+    default_head_key = next(iter(heads_map.keys()))
+
+    router_heads = []
+    arm_names_by_corpus = []
+    arm_names = []
+    base_priors = []
+    quality_mults = []
+    ref_npb_list = []
+    macro_groups = []
+
+    for c_raw, c_dedup, c_prior in zip(corpora, deduped, corpus_priors):
+        c_base = os.path.basename(str(c_raw).rstrip("/"))
+        head_key = None
+        for cand in (c_dedup, str(c_raw), c_base):
+            if cand in heads_map:
+                head_key = cand
+                break
+        if head_key is None:
+            # Heuristic fallback for 2-group (`nemotron_c64` / `mathcode_c64`) archives
+            low_c = c_base.lower()
+            if "mathcode_c64" in heads_map and any(t in low_c for t in ("math", "code", "stack")):
+                head_key = "mathcode_c64"
+            else:
+                head_key = default_head_key
+
+        w_mat, b_vec = heads_map[head_key]
+        k_c = int(b_vec.shape[0])
+        router_heads.append((w_mat, b_vec))
+
+        s_rows = None
+        for cand in (c_dedup, str(c_raw), c_base, head_key):
+            if cand in meta_by_shard and len(meta_by_shard[cand]) == k_c:
+                s_rows = meta_by_shard[cand]
+                break
+
+        if s_rows is not None:
+            shares = [max(1.0e-6, float(r.get("within_shard_token_share", 1.0 / k_c))) for r in s_rows]
+            sh_sum = sum(shares) or 1.0
+            shares = [s / sh_sum for s in shares]
+            c_arms = []
+            for k_i, r in enumerate(s_rows):
+                a_name = f"{c_dedup}::{r['arm_name'].split(':')[-1]}" if ":" in str(r.get("arm_name", "")) else f"{c_dedup}::c{k_i:02d}"
+                c_arms.append(a_name)
+                arm_names.append(a_name)
+                base_priors.append(float(c_prior) * shares[k_i])
+                quality_mults.append(float(r.get("quality_mult", 1.0)))
+                ref_val = r.get("ref_nats_per_byte")
+                ref_npb_list.append(None if ref_val is None else float(ref_val))
+                m_grp = infer_macro_task_group(str(r.get("macro_group") or c_dedup))
+                macro_groups.append(m_grp)
+            arm_names_by_corpus.append(c_arms)
+        else:
+            c_arms = [f"{c_dedup}::c{k_i:02d}" for k_i in range(k_c)]
+            arm_names_by_corpus.append(c_arms)
+            m_grp = infer_macro_task_group(c_dedup)
+            for a_name in c_arms:
+                arm_names.append(a_name)
+                base_priors.append(float(c_prior) / max(1, k_c))
+                quality_mults.append(1.0)
+                ref_npb_list.append(None)
+                macro_groups.append(m_grp)
+
+    p_sum = sum(base_priors) or 1.0
+    base_priors = [p / p_sum for p in base_priors]
+    return (
+        router_heads,
+        n_features,
+        arm_names_by_corpus,
+        arm_names,
+        base_priors,
+        quality_mults,
+        ref_npb_list,
+        macro_groups,
+    )
+
+
+class SemanticClusterSamplingDataset(_WrapperDataset):
+    """Read-time semantic-cluster deficit sampler over COS / Parquet / Arrow `strata` streams.
+
+    Supports heterogeneous cluster counts `K_c` per corpus (e.g., `[24, 24, 8, 8]` = 64 semantic arms),
+    fork-safe ~5 us/doc CPU hashed n-gram routing (`0` PVC shard files, `0` GPU proxy contention),
+    bounded per-cluster lookahead buffers (`LME_TIER_BUFFER_CAP`), and live OS shared-memory `weights_shm`.
+    """
+
+    def __init__(
+        self,
+        datapath: str,
+        dataset,
+        delimiter_token: Any,
+        corpus_names: Sequence[str],
+        router_heads: Sequence[ tuple ],
+        n_features: int,
+        weights: Sequence[float],
+        token_byte_table: Optional[List[bytes]] = None,
+        tokenizer=None,
+        weights_shm=None,
+        max_lookahead: Optional[int] = None,
+        buffer_cap: int = 256,
+    ):
+        super().__init__(dataset)
+        self.datapath = datapath
+        self.delimiter = delimiter_token
+        self.corpus_names = list(corpus_names)
+        self.router_heads = list(router_heads)
+        self.n_features = int(n_features)
+        self.clusters_per_corpus = [int(b.shape[0]) for _, b in self.router_heads]
+        self.arm_offsets = [0]
+        for k_c in self.clusters_per_corpus:
+            self.arm_offsets.append(self.arm_offsets[-1] + k_c)
+        self.num_arms = self.arm_offsets[-1]
+
+        _s = float(sum(weights)) or 1.0
+        self.weights = [float(w) / _s for w in weights]
+        assert len(self.weights) == self.num_arms, f"weights {len(self.weights)} != arms {self.num_arms}"
+        self.weights_shm = weights_shm
+        if self.weights_shm is not None:
+            assert len(self.weights_shm) == self.num_arms, (
+                f"weights_shm length {len(self.weights_shm)} must match number of arms {self.num_arms}"
+            )
+
+        self.token_byte_table = token_byte_table
+        self.tokenizer = tokenizer if token_byte_table is None else None
+        self.tokens_seen = [0] * self.num_arms
+        max_k = max(self.clusters_per_corpus) if self.clusters_per_corpus else 1
+        self.max_lookahead = int(max_lookahead) if max_lookahead is not None else max(64, 4 * max_k)
+        self.buffer_cap = max(4, int(buffer_cap))
+        self._dropped = 0
+        self._starve_fallback = 0
+        self.corpus_data = []
+        self.state_params = ["tokens_seen"]
+
+    def _live_weights(self):
+        if self.weights_shm is not None:
+            return self.weights_shm.tolist()
+        return self.weights
+
+    def setup(self):
+        if not self.is_setup:
+            _StatefulDataset.setup(self)
+            self.corpus_data = []
+            for i, c in enumerate(self.corpus_names):
+                self.corpus_data.append(deepcopy(self.dataset))
+                self.corpus_data[-1].datapath = os.path.join(self.datapath, c)
+                self.corpus_data[-1].rank = self.rank
+                self.corpus_data[-1].worldsize = self.worldsize
+                self.corpus_data[-1].local_worldsize = self.local_worldsize
+                log_rank_0(
+                    logging.INFO,
+                    f"Worker {self.rank} assembled semantic-cluster corpus base for {c} "
+                    f"({self.clusters_per_corpus[i]} clusters), {i+1} of {len(self.corpus_names)}",
+                )
+            [d.setup() for d in self.corpus_data]
+
+    def _arm_to_corpus_and_cluster(self, arm_idx: int):
+        c_idx = bisect.bisect_right(self.arm_offsets, arm_idx) - 1
+        c_idx = max(0, min(c_idx, len(self.corpus_names) - 1))
+        return c_idx, arm_idx - self.arm_offsets[c_idx]
+
+    def _cluster_of(self, c_idx: int, doc: Sequence[int]) -> int:
+        w_mat, b_vec = self.router_heads[c_idx]
+        if b_vec.shape[0] <= 1:
+            return 0
+        txt = _decode_doc_prefix_fast(
+            doc, self.token_byte_table, tokenizer=self.tokenizer, delimiter=self.delimiter, max_tokens=192
+        )
+        return _route_doc_with_head(txt, w_mat, b_vec, self.n_features)
+
+    def __iter__(self):
+        self.setup()
+        iters = [iter(d) for d in self.corpus_data]
+        delimiter = self.delimiter
+        buffers = [[[] for _ in range(k_c)] for k_c in self.clusters_per_corpus]
+
+        def pull_doc(c_idx):
+            full = []
+            while True:
+                ch = next(iters[c_idx])
+                full.extend(ch)
+                if len(ch) > 0 and ch[-1] == delimiter:
+                    return full
+
+        while True:
+            weights = self._live_weights()
+            denom = sum(self.tokens_seen) + 1e-9
+            offs = [weights[a] - self.tokens_seen[a] / denom for a in range(self.num_arms)]
+            a = max((diff, i) for i, diff in enumerate(offs))[1]
+            c, k = self._arm_to_corpus_and_cluster(a)
+            k_c = self.clusters_per_corpus[c]
+
+            pulls = 0
+            lookahead_c = max(32, min(self.max_lookahead, 4 * k_c))
+            while len(buffers[c][k]) == 0 and pulls < lookahead_c:
+                doc = pull_doc(c)
+                kk = self._cluster_of(c, doc)
+                if len(buffers[c][kk]) < self.buffer_cap:
+                    buffers[c][kk].append(doc)
+                else:
+                    self._dropped += 1
+                    if self._dropped % 100000 == 1:
+                        log_rank_0(
+                            logging.INFO,
+                            f"ZPD+LP semantic: buffer_cap={self.buffer_cap} hit; dropped #{self._dropped} "
+                            f"(corpus_idx={c} cluster={kk}) -- bounds memory, doc re-drawn later",
+                        )
+                pulls += 1
+
+            if len(buffers[c][k]) == 0:
+                cand = [kk for kk in range(k_c) if buffers[c][kk]]
+                if not cand:
+                    doc = pull_doc(c)
+                    kk = self._cluster_of(c, doc)
+                    buffers[c][kk].append(doc)
+                    cand = [kk]
+                k = max(cand, key=lambda kk: (len(buffers[c][kk]), -abs(kk - k)))
+                a = self.arm_offsets[c] + k
+                self._starve_fallback += 1
+                if self._starve_fallback % 1000 == 1:
+                    log_rank_0(
+                        logging.INFO,
+                        f"ZPD+LP semantic: starvation fallback #{self._starve_fallback} "
+                        f"(corpus_idx={c} served cluster={k})",
+                    )
+
+            doc = buffers[c][k].pop(0)
+            self.tokens_seen[a] += len(doc)
+            yield doc
+
+    def state_dict(self):
+        self.setup()
+        out = {self.statename("semantic_corpus_states"): [d.state_dict() for d in self.corpus_data]}
+        out.update(_StatefulDataset.state_dict(self))
+        return out
+
+    def load_state_dict(self, state_dicts, sharded_input=False):
+        self.setup()
+        sharded_dicts = _StatefulDataset.load_state_dict(self, state_dicts, sharded_input)
+        for i, subdata in enumerate(self.corpus_data):
+            subdata.load_worldsize = self.load_worldsize
+            subdata.load_state_dict(
+                [sd[self.statename("semantic_corpus_states")][i] for sd in sharded_dicts],
+                True,
+            )
+        return sharded_dicts
+
+
+def build_semantic_experimental_data_loader(
+    cfg,
+    tokenizer: TOKENIZER_TYPE,
+    router_heads,
+    n_features: int,
+    arm_weights: Sequence[float],
+    weights_shm=None,
+    token_byte_table: Optional[List[bytes]] = None,
+):
+    """Build COS/Parquet/Arrow `strata` training DataLoader routed by `SemanticClusterSamplingDataset`."""
+    datasets, _ = parse_data_args(cfg.datasets, cfg.weights)
+
+    def causal_lm(data_seq, prompt_len=0):
+        return torch.LongTensor(data_seq)
+
+    droplist = [int(x.strip()) for x in cfg.drop_tokens.split(",") if len(x.strip()) > 0]
+    droplist = droplist + [cfg.bos_token, cfg.eos_token]
+    filehandler = _build_filehandler(cfg, tokenizer)
+    if token_byte_table is None:
+        token_byte_table = _build_fast_token_byte_table(tokenizer)
+
+    data = StreamingDocDataset(
+        cfg.dataset_path,
+        ProcessGroupManager.get_data_parallel_rank(),
+        ProcessGroupManager.get_data_parallel_world_size(),
+        filehandler,
+        cfg.eos_token,
+        bos_token=None if cfg.bos_token == -1 else cfg.bos_token,
+        strip_tokens=set(droplist),
+        min_length=3,
+        seed=42,
+    )
+    data = ScalableShardDataset(
+        data,
+        cfg.eos_token,
+        n_logical_shards=cfg.logical_shards,
+    )
+    data = SemanticClusterSamplingDataset(
+        cfg.dataset_path,
+        data,
+        cfg.eos_token,
+        corpus_names=datasets,
+        router_heads=router_heads,
+        n_features=n_features,
+        weights=arm_weights,
+        token_byte_table=token_byte_table,
+        tokenizer=tokenizer,
+        weights_shm=weights_shm,
+        buffer_cap=int(os.environ.get("LME_TIER_BUFFER_CAP", "256")),
+    )
+    data = BufferDataset(
+        data,
+        cfg.seq_len + 1,
+        pack_hard=True,
+    )
+    _preload = int(os.environ.get("LME_PRELOAD_BUFFER", "10000"))
+    data = PreloadBufferDataset(data, _preload)
+    data = PreprocessDataset(data, causal_lm)
+    if cfg.enable_checkpoint and not cfg.checkpoint_model_weights_only:
+        data = CheckpointDataset(
+            data,
+            cfg.checkpoint_folder,
+            cfg.checkpoint_interval,
+            cfg.batch_size * cfg.gradient_accumulation_steps / max(1, cfg.num_workers),
+        )
+    return iter(torch.utils.data.DataLoader(data, num_workers=cfg.num_workers, batch_size=cfg.batch_size))
+
+
+def _build_zpd_lp_semantic_probe_batches(
+    cfg,
+    tokenizer,
+    corpora: Sequence[str],
+    router_heads,
+    n_features: int,
+    arm_names_by_corpus: Sequence[Sequence[str]],
+    micro_batch_size: int,
+    probe_steps: int,
+    token_byte_table: Optional[List[bytes]] = None,
+):
+    """Cache `probe_steps` probe batches `[micro_batch_size, seq_len+1]` per semantic cluster arm on COS `strata`."""
+    need = int(cfg.seq_len) + 1
+    delimiter = cfg.eos_token
+    target = probe_steps * micro_batch_size
+    if token_byte_table is None:
+        token_byte_table = _build_fast_token_byte_table(tokenizer)
+
+    probe_batches_per_arm = []
+    for c_idx, c in enumerate(corpora):
+        w_mat, b_vec = router_heads[c_idx]
+        k_c = int(b_vec.shape[0])
+        c_arm_names = arm_names_by_corpus[c_idx]
+        cluster_seqs = [[] for _ in range(k_c)]
+        cluster_buf = [[] for _ in range(k_c)]
+        # Use n_logical_shards=1 during initial probe caching to read COS parquet files sequentially
+        gen = _iter_whole_docs(iter(_corpus_chunk_source(cfg, tokenizer, c, n_logical_shards=1)), delimiter)
+        cap = max(256, target * k_c * 40)
+        pulled = 0
+        while not all(len(cluster_seqs[k]) >= target for k in range(k_c)) and pulled < cap:
+            full = next(gen)
+            pulled += 1
+            txt = _decode_doc_prefix_fast(
+                full, token_byte_table, tokenizer=tokenizer, delimiter=delimiter, max_tokens=192
+            )
+            kk = _route_doc_with_head(txt, w_mat, b_vec, n_features)
+            cluster_buf[kk].extend(full)
+            while len(cluster_buf[kk]) >= need:
+                cluster_seqs[kk].append(cluster_buf[kk][:need])
+                cluster_buf[kk] = cluster_buf[kk][need:]
+
+        # Flush any partial tail buffers that still help scarce clusters before borrowing from donors
+        for k in range(k_c):
+            if len(cluster_seqs[k]) == 0 and len(cluster_buf[k]) > 0:
+                reps = int(math.ceil(need / len(cluster_buf[k])))
+                cluster_seqs[k].append((cluster_buf[k] * reps)[:need])
+
+        for k in range(k_c):
+            if len(cluster_seqs[k]) < target:
+                donors = sorted(
+                    (kk for kk in range(k_c) if cluster_seqs[kk]),
+                    key=lambda kk: (-len(cluster_seqs[kk]), abs(kk - k)),
+                )
+                pool = cluster_seqs[k][:] or (cluster_seqs[donors[0]][:] if donors else [])
+                idx_p = 0
+                while len(cluster_seqs[k]) < target and pool:
+                    cluster_seqs[k].append(pool[idx_p % len(pool)])
+                    idx_p += 1
+            batches = [
+                torch.tensor(cluster_seqs[k][b * micro_batch_size : (b + 1) * micro_batch_size], dtype=torch.long)
+                for b in range(probe_steps)
+            ]
+            probe_batches_per_arm.append(batches)
+            log_rank_0(
+                logging.INFO,
+                f"ZPD+LP semantic probe: cached {probe_steps} x {tuple(batches[0].shape)} batches for arm '{c_arm_names[k]}'",
+            )
+    return probe_batches_per_arm
+
+
 def get_zpd_lp_ibm_dataloaders(args, tokenizer, zpd_lp_state=None):
     """ZPD+LP auto-curriculum over the COS / on-the-fly-tokenization stream (FSDPDataset / IBMDataset).
 
-    Arms = the sub-datasets (num_tiers_per_shard is forced to 1; COS parquet has no per-doc length index for
-    length-tiers). Sampling weights live in a shared-memory tensor that the dataloader-agnostic ZPDLPController
-    writes every probe; SamplingDataset reads it on each doc-selection so the curriculum reaches every forked
-    worker. Probe batches are cached once from the train stream (v1). Reuses SoftenedZPDLPScheduler +
-    ZPDLPController and the train.py probe/freeze/checkpoint hooks unchanged (train.py resolves the controller
-    via train_dataloader_iterator.zpd_lp_controller or ZPDLPController.get_active()).
+    Supports three modes via `args.zpd_lp_args`:
+      1. `cluster_index_dir != None`: Read-time 64-cluster semantic routing (`SemanticClusterSamplingDataset`)
+         + optional within-shard `quality_mult` + static `ref_nats_per_byte` excess-NLL floors (`0` PVC shards, `0` GPU proxy).
+      2. `num_tiers_per_shard > 1`: Read-time per-doc length-tiering (`TieredSamplingDataset`, `corpus::t0..tK`).
+      3. `num_tiers_per_shard == 1`: Per-subdataset dynamic sampling (`SamplingDataset`).
+    All three modes support `enable_task_crosstalk: true` and checkpoint state resume.
     """
     from .megatron.zpd_lp_dataset import SoftenedZPDLPScheduler, ZPDLPController
 
@@ -1988,12 +2525,11 @@ def get_zpd_lp_ibm_dataloaders(args, tokenizer, zpd_lp_state=None):
     cfg.set("checkpoint_interval", args.save_args.save_interval)
     cfg.set("gradient_accumulation_steps", args.training_parameters.gradient_accumulation_steps)
 
-    zpd_cfg = args.zpd_lp_args
+    zpd_cfg = deepcopy(args.zpd_lp_args)
     micro_batch_size = int(args.training_parameters.micro_batch_size)
     sequence_length = int(cfg.sequence_length)
     probe_steps = int(zpd_cfg.probe_steps)
 
-    # Arms = sub-datasets. num_tiers_per_shard>1 (intra-dataset length-tiers) is unsupported on COS (no .idx).
     datasets, weights = parse_data_args(cfg.datasets, cfg.weights)
     assert datasets is not None and len(datasets) >= 1, "ZPD+LP IBM path requires explicit datasets in class_args"
     if weights is None:
@@ -2004,7 +2540,90 @@ def get_zpd_lp_ibm_dataloaders(args, tokenizer, zpd_lp_state=None):
     _w_sum = float(sum(weights))
     corpus_priors = [float(w) / _w_sum for w in weights]
 
-    if num_tiers <= 1:
+    if zpd_cfg.cluster_index_dir:
+        token_byte_table = _build_fast_token_byte_table(tokenizer)
+        (
+            router_heads,
+            n_features,
+            arm_names_by_corpus,
+            arm_names,
+            base_priors,
+            quality_mults,
+            ref_npb_list,
+            auto_macro_groups,
+        ) = _load_cos_cluster_index(zpd_cfg.cluster_index_dir, corpora, corpus_priors)
+
+        # Apply within-corpus RHO-1/Mindermann quality_mult while preserving each corpus's initial macro budget
+        if zpd_cfg.apply_cluster_quality_mult and any(abs(q - 1.0) > 1e-6 for q in quality_mults):
+            tilted = []
+            offset = 0
+            for c_idx, c_arms in enumerate(arm_names_by_corpus):
+                k_c = len(c_arms)
+                sub_q = [base_priors[offset + k] * quality_mults[offset + k] for k in range(k_c)]
+                sub_s = sum(sub_q) or 1.0
+                c_p = corpus_priors[c_idx]
+                tilted.extend([c_p * (v / sub_s) for v in sub_q])
+                offset += k_c
+            t_sum = sum(tilted) or 1.0
+            base_priors = [v / t_sum for v in tilted]
+
+        if zpd_cfg.macro_groups is None:
+            zpd_cfg.macro_groups = auto_macro_groups
+
+        num_arms = len(arm_names)
+        log_rank_0(
+            logging.INFO,
+            f"> building ZPD+LP semantic-cluster COS curriculum ({num_arms} arms from {zpd_cfg.cluster_index_dir})",
+        )
+        weights_shm = torch.tensor(base_priors, dtype=torch.float64).share_memory_()
+        train_dataloader = build_semantic_experimental_data_loader(
+            cfg,
+            tokenizer,
+            router_heads=router_heads,
+            n_features=n_features,
+            arm_weights=base_priors,
+            weights_shm=weights_shm,
+            token_byte_table=token_byte_table,
+        )
+        probe_batches_per_arm = _build_zpd_lp_semantic_probe_batches(
+            cfg,
+            tokenizer,
+            corpora=corpora,
+            router_heads=router_heads,
+            n_features=n_features,
+            arm_names_by_corpus=arm_names_by_corpus,
+            micro_batch_size=micro_batch_size,
+            probe_steps=probe_steps,
+            token_byte_table=token_byte_table,
+        )
+
+        # Auto-wire cached `nats/byte` reference floors into exact token-space `arm_ref_losses` (`excess_nll`)
+        if (
+            zpd_cfg.use_cluster_ref_floors
+            and zpd_cfg.arm_ref_losses is None
+            and all(r is not None for r in ref_npb_list)
+        ):
+            arm_ref_losses = []
+            for a_idx, arm_batches in enumerate(probe_batches_per_arm):
+                if token_byte_table is not None:
+                    t_len = len(token_byte_table)
+                    tot_b = 0
+                    tot_t = 0
+                    for tb in arm_batches:
+                        tgt = tb[:, 1:].reshape(-1).tolist()
+                        tot_t += len(tgt)
+                        tot_b += sum(len(token_byte_table[i]) for i in tgt if 0 <= i < t_len)
+                    bpt = max(1.0, float(tot_b) / float(max(1, tot_t)))
+                else:
+                    bpt = 4.0
+                arm_ref_losses.append(float(ref_npb_list[a_idx]) * bpt)
+            zpd_cfg.arm_ref_losses = arm_ref_losses
+            zpd_cfg.zpd_mode = "excess_nll"
+            log_rank_0(
+                logging.INFO,
+                f"> ZPD+LP semantic-cluster COS: activated excess_nll with {len(arm_ref_losses)} cached proxy floors",
+            )
+    elif num_tiers <= 1:
         # ---- arms = sub-datasets (default COS path; unchanged) ----
         arm_names = list(corpora)
         base_priors = list(corpus_priors)

@@ -440,15 +440,20 @@ class ZPDLPArgs(BaseArgs):
     probe_interval: int = 250
     # number of micro-batches per DP rank evaluated on each arm's disjoint val split per probe
     probe_steps: int = 2
-    # ZPD competence mode: "token_prob_band" (domain-entropy invariant) or "nll_competence"
+    # ZPD competence mode: "token_prob_band" (domain-entropy invariant), "nll_competence", or "excess_nll"
     zpd_mode: str = "token_prob_band"
     # ZPD competence band [acc_band_low, acc_band_high], peaking at midpoint
     acc_band_low: float = 0.15
     acc_band_high: float = 0.85
-    # NLL-to-competence mapping parameters (used only when zpd_mode == "nll_competence")
+    # NLL-to-competence mapping parameters (used when zpd_mode == "nll_competence")
     nll_baseline: float = 1.15
     nll_slope: float = 0.45
-    # EMA smoothing factor for relative learning progress
+    # Optional per-arm reference/proxy NLL floors for reducible excess-loss mode (zpd_mode == "excess_nll")
+    arm_ref_losses: list[float] | None = None
+    excess_margin: float = 0.015
+    excess_beta: float = 1.80
+    # EMA smoothing factor for competence and relative learning progress
+    competence_ema_alpha: float = 0.5
     lp_ema_alpha: float = 0.5
     # sliding window (in probe intervals) for computing relative NLL drop
     lp_window_probes: int = 4
@@ -472,6 +477,26 @@ class ZPDLPArgs(BaseArgs):
     use_prior_weights: bool = True
     # keep curriculum weights frozen during the final WSD LR decay/cooldown phase
     freeze_during_lr_decay: bool = False
+    # 2-Level Task Cross-Talk (`cross_task_zpd_lp`): dynamically shift macro budgets across task/domain families
+    # (e.g., ordering Web Text vs. FineMath vs. MegaMath based on active task frontier ZPD + LP + anti-forgetting)
+    enable_task_crosstalk: bool = False
+    # optional explicit macro task group name per arm (when None, auto-inferred from shard/corpus basenames,
+    # e.g., merging `web-nemotron-cc-hq-p2_0:*` and `web-nemotron-cc-hq-p2_1:*` into `web-nemotron-cc-hq-p2`)
+    macro_groups: list[str] | None = None
+    crosstalk_temperature: float = 0.45
+    crosstalk_exploration_floor: float = 0.20
+    max_macro_weight_mult: float = 2.0
+    max_macro_abs_cap: float = 0.85
+    crosstalk_lp_weight: float = 1.4
+    crosstalk_zpd_weight: float = 1.0
+    crosstalk_forgetting_weight: float = 1.6
+    pre_zpd_competence_threshold: float = 0.06
+    pre_zpd_damping: float = 0.35
+    # Optional precomputed 64-cluster semantic router + proxy-floor index directory for COS/strata
+    # (`FSDPDataset` / `IBMDataset`), built via `experiments/auto-curriculum/scripts/build_64cluster_index.py`
+    cluster_index_dir: str | None = None
+    apply_cluster_quality_mult: bool = True
+    use_cluster_ref_floors: bool = True
 
     def model_post_init(self, __context: Any) -> None:
         assert self.num_tiers_per_shard >= 1, "num_tiers_per_shard must be >= 1"
@@ -480,14 +505,22 @@ class ZPDLPArgs(BaseArgs):
         assert self.zpd_mode in (
             "token_prob_band",
             "nll_competence",
-        ), f"unexpected zpd_mode ({self.zpd_mode}); choose 'token_prob_band' or 'nll_competence'"
+            "excess_nll",
+        ), f"unexpected zpd_mode ({self.zpd_mode}); choose 'token_prob_band', 'nll_competence', or 'excess_nll'"
         assert 0.0 < self.acc_band_low < self.acc_band_high < 1.0, "require 0 < acc_band_low < acc_band_high < 1"
+        assert 0.0 < self.competence_ema_alpha <= 1.0, "require 0 < competence_ema_alpha <= 1"
         assert 0.0 < self.lp_ema_alpha <= 1.0, "require 0 < lp_ema_alpha <= 1"
         assert self.lp_window_probes >= 1, "lp_window_probes must be >= 1"
         assert self.temperature > 0.0, "temperature must be > 0"
         assert 0.0 <= self.exploration_floor <= 0.5, "require 0 <= exploration_floor <= 0.5"
         assert self.max_arm_weight_mult >= 1.0, "max_arm_weight_mult must be >= 1.0"
         assert 0.0 < self.max_arm_abs_cap <= 1.0, "require 0 < max_arm_abs_cap <= 1.0"
+        assert self.crosstalk_temperature > 0.0, "crosstalk_temperature must be > 0"
+        assert 0.0 <= self.crosstalk_exploration_floor <= 0.5, "require 0 <= crosstalk_exploration_floor <= 0.5"
+        assert self.max_macro_weight_mult >= 1.0, "max_macro_weight_mult must be >= 1.0"
+        assert 0.0 < self.max_macro_abs_cap <= 1.0, "require 0 < max_macro_abs_cap <= 1.0"
+        assert 0.0 <= self.pre_zpd_competence_threshold < 1.0, "require 0 <= pre_zpd_competence_threshold < 1"
+        assert 0.0 < self.pre_zpd_damping <= 1.0, "require 0 < pre_zpd_damping <= 1"
 
 
 class TeacherArgs(BaseArgs):
