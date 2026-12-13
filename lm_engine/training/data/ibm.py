@@ -2462,7 +2462,7 @@ def _build_zpd_lp_semantic_probe_batches(
         cluster_seqs = [[] for _ in range(k_c)]
         cluster_buf = [[] for _ in range(k_c)]
         # Use n_logical_shards=1 during initial probe caching to read COS parquet files sequentially
-        gen = _iter_whole_docs(iter(_corpus_chunk_source(cfg, tokenizer, c, n_logical_shards=1)), delimiter)
+        gen = _iter_whole_docs(iter(_corpus_chunk_source(cfg, tokenizer, c, rank=0, worldsize=1, n_logical_shards=1)), delimiter)
         cap = max(256, target * k_c * 40)
         pulled = 0
         while not all(len(cluster_seqs[k]) >= target for k in range(k_c)) and pulled < cap:
