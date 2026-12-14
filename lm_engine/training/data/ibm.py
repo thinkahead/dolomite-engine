@@ -413,6 +413,39 @@ class ParquetHandler(_ShardFileHandler):
         return doc[index : index + n_pull]
 
 
+# ── COS transient-error resilience (added by scripts/patch_cos_retry.py) ───────────────────────────────────
+_COS_TRANSIENT = ("SERVICE_UNAVAILABLE", "SlowDown", "Throttl", "InternalError", "Timeout", "timed out",
+                  "Connection", "ConnectionError", "503", "500", "RequestTimeout", "temporarily", "reset by peer")
+
+
+def _cos_is_transient(e):
+    s = str(e)
+    return any(t.lower() in s.lower() for t in _COS_TRANSIENT)
+
+
+def _cos_retry(fn, *, label=""):
+    """Retry a COS/S3 network op through transient errors (503 SERVICE_UNAVAILABLE, SlowDown, timeouts, resets)
+    with exponential backoff + jitter, so one transient object-store blip does not kill a multi-day run.
+    Non-transient errors (NoSuchKey, AccessDenied, ...) are re-raised immediately. Tunable via env:
+    LME_COS_RETRY_ATTEMPTS (8), LME_COS_RETRY_BASE_S (1.0), LME_COS_RETRY_CAP_S (60)."""
+    import os as _os
+    import time as _time
+    import random as _random
+    attempts = int(_os.environ.get("LME_COS_RETRY_ATTEMPTS", "8"))
+    base = float(_os.environ.get("LME_COS_RETRY_BASE_S", "1.0"))
+    cap = float(_os.environ.get("LME_COS_RETRY_CAP_S", "60"))
+    for i in range(1, attempts + 1):
+        try:
+            return fn()
+        except (OSError, IOError) as e:
+            if i >= attempts or not _cos_is_transient(e):
+                raise
+            delay = min(cap, base * (2 ** (i - 1))) * (0.5 + _random.random())
+            print(f"[cos-retry] {label}: attempt {i}/{attempts} failed ({type(e).__name__}: {e}); "
+                  f"retrying in {delay:.1f}s", flush=True)
+            _time.sleep(delay)
+
+
 class COSParquetHandler(ParquetHandler):
     """
     COS-streaming ParquetHandler: fetches each shard from object storage on open(), caches it on
@@ -444,6 +477,8 @@ class COSParquetHandler(ParquetHandler):
                 secret_key=os.environ["AWS_SECRET_ACCESS_KEY"],
                 region=os.environ.get("AWS_REGION", "us-east"),
                 scheme="https",
+                retry_strategy=pafs.AwsStandardS3RetryStrategy(
+                    max_attempts=int(os.environ.get("LME_COS_S3_MAX_ATTEMPTS", "10"))),
             )
         return self._fs
 
@@ -457,8 +492,17 @@ class COSParquetHandler(ParquetHandler):
         if not (os.path.exists(local) and os.path.getsize(local) > 0):
             os.makedirs(os.path.dirname(local), exist_ok=True)
             tmp = local + "." + str(os.getpid()) + ".tmp"
-            with self._s3().open_input_file(f"{self.bucket}/{key}") as s, open(tmp, "wb") as d:
-                shutil.copyfileobj(s, d, 16 * 1024 * 1024)
+            def _dl():
+                with self._s3().open_input_file(f"{self.bucket}/{key}") as s, open(tmp, "wb") as d:
+                    shutil.copyfileobj(s, d, 16 * 1024 * 1024)
+            try:
+                _cos_retry(_dl, label=f"fetch {key}")
+            except Exception:
+                try:
+                    os.remove(tmp)
+                except OSError:
+                    pass
+                raise
             os.replace(tmp, local)
         if local in self._lru:
             self._lru.remove(local)
@@ -476,7 +520,9 @@ class COSParquetHandler(ParquetHandler):
 
     def length(self, path):
         _, key = self._cos_key(path)
-        return pq.read_metadata(self._s3().open_input_file(f"{self.bucket}/{key}")).num_rows
+        return _cos_retry(
+            lambda: pq.read_metadata(self._s3().open_input_file(f"{self.bucket}/{key}")).num_rows,
+            label=f"length {key}")
 
 
 class PreprocessDataset(_WrapperDataset):
